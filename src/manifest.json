@@ -1,0 +1,53 @@
+{
+  "SDKVersion": 3,
+  "Author": "Freebuff",
+  "Name": "GIF Deck",
+  "Description": "Plays one animated GIF across all 15 keys of a Soomfon Stream Controller (CN001). The side info screen stays untouched.",
+  "Category": "GIF Deck",
+  "Icon": "static/plugin-icon.png",
+  "CategoryIcon": "static/category-icon.png",
+  "Version": "1.0.0",
+  "URL": "https://github.com/MeltdownCore/streamdock-gif-deck",
+  "CodePathWin": "plugin/index.js",
+  "CodePathMac": "plugin/index.js",
+  "OS": [
+    {
+      "Platform": "windows",
+      "MinimumVersion": "10"
+    },
+    {
+      "Platform": "mac",
+      "MinimumVersion": "11.0"
+    }
+  ],
+  "Software": {
+    "MinimumVersion": "3.10.188.226"
+  },
+  "Nodejs": {
+    "Version": "20"
+  },
+  "Actions": [
+    {
+      "UUID": "com.freebuff.streamdock.gifdeck.tile",
+      "Name": "Full Deck GIF",
+      "Tooltip": "Shows one GIF across all 15 keys. Put it on every key, or import the included GIF Deck scene.",
+      "Icon": "static/action-icon.png",
+      "PropertyInspectorPath": "propertyInspector/index.html",
+      "Controllers": [
+        "Keypad"
+      ],
+      "UserTitleEnabled": false,
+      "DisableAutomaticStates": true,
+      "SupportedInMultiActions": false,
+      "Settings": {},
+      "States": [
+        {
+          "Image": "static/tile.png",
+          "ShowTitle": false,
+          "TitleAlignment": "middle",
+          "FontSize": "8"
+        }
+      ]
+    }
+  ]
+}

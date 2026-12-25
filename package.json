@@ -1,0 +1,15 @@
+{
+  "name": "streamdock-gif-deck",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Full-deck GIF plugin for Soomfon Stream Dock CN001 (5x3 keys) and Stream Controller",
+  "license": "MIT",
+  "scripts": {
+    "assets": "python tools/make_assets.py",
+    "build": "python tools/build.py",
+    "test": "node tools/selftest.js"
+  },
+  "dependencies": {
+    "omggif": "^1.0.10"
+  }
+}
