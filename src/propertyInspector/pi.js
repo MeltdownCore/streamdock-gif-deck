@@ -417,6 +417,7 @@ function renderPlaylist(items, ss, saverActive, editLocked) {
 function applyStatus(status) {
   latestStatus = status;
   const cov = status.coverage || { cols: 5, rows: 3, total: 15, used: 0, keys: [], missing: [] };
+  const ss = status.screensaver || {};
   renderDeck(cov);
   els.coveredCount.textContent = String(cov.used);
   els.totalCount.textContent = String(cov.total);
@@ -434,15 +435,19 @@ function applyStatus(status) {
     hint.classList.remove('hidden', 'ok');
     if (cov.total === 15) {
       hint.innerHTML = '<b>' + missing + ' ' + (missing === 1 ? 'key is' : 'keys are') + ' still empty.</b> ' +
-        'The screensaver fills all 15 keys with a full-deck background. For the main GIF, open <b>Settings → Scenes</b>, ' +
-        'choose <b>Import Scene</b>, and pick <b>GIF Deck.streamDockProfile</b>, or drag <b>Full Deck GIF</b> onto the empty keys.';
+        'One <b>Full Deck GIF</b> key is enough: when the screensaver starts, it switches to the bundled ' +
+        '<b>GIF Deck Screensaver</b> profile to fill all 15 keys, and returns to your profile when it stops. ' +
+        'If Stream Controller asks to install the bundled profile, choose <b>Install Profiles</b>. ' +
+        (ss.profileTakeover === 'unavailable'
+          ? 'The profile is still not installed: reinstall or update the plugin and choose <b>Install Profiles</b> when Stream Controller asks. '
+          : '') +
+        'For the main GIF, import <b>GIF Deck.streamDockProfile</b> or drag <b>Full Deck GIF</b> onto the empty keys.';
     } else {
       hint.innerHTML = '<b>' + missing + ' ' + (missing === 1 ? 'key is' : 'keys are') + ' still empty.</b> ' +
         'Drag <b>Full Deck GIF</b> onto every key to complete the picture.';
     }
   }
 
-  const ss = status.screensaver || {};
   const saverActive = !!ss.active;
   if (!tabInitialized && els.tabSingle) {
     tabInitialized = true;
@@ -550,22 +555,31 @@ function refreshUI() {
   const intervalText = intervalLabel(ss.intervalSec);
   let mainText = 'Screensaver is off';
   let subText = '';
+  // Without the bundled profile only the GIF Deck keys reach this plugin.
+  const fallbackOnly = ss.profileTakeover === 'unavailable';
   const stopHint = Number(ss.pressCount) >= 1
-    ? 'Press any deck key once more to stop.'
-    : 'Press any deck key twice to stop.';
+    ? (fallbackOnly ? 'Click the GIF Deck key again to stop.' : 'Click any deck key again to stop.')
+    : (fallbackOnly ? 'Double-click the GIF Deck key to stop.' : 'Double-click any deck key to stop.');
+  const takeoverHint = ss.profileTakeover === 'pending'
+    ? ' · filling all 15 keys…'
+    : ss.profileTakeover === 'active'
+      ? ' · all 15 keys covered'
+      : fallbackOnly
+        ? ' · full-deck profile is not installed; only GIF Deck keys show the screensaver'
+        : '';
   if (saverActive) {
     if (current) {
       if (s.phase === 'loading') {
         mainText = 'Loading screensaver item…';
-        subText = 'Item ' + (idx + 1) + ' of ' + items.length + ': ' + current.name + ' · ' + stopHint;
+        subText = 'Item ' + (idx + 1) + ' of ' + items.length + ': ' + current.name + takeoverHint + ' · ' + stopHint;
       } else {
         mainText = 'Screensaver is on';
         subText = 'Item ' + (idx + 1) + ' of ' + items.length + ': ' + current.name +
-          ' · next in ' + formatCountdown(ss.nextChangeMs) + ' · ' + stopHint;
+          ' · next in ' + formatCountdown(ss.nextChangeMs) + takeoverHint + ' · ' + stopHint;
       }
     } else {
       mainText = 'Screensaver is starting…';
-      subText = items.length ? 'Item 1 of ' + items.length + ' · ' + stopHint : '';
+      subText = items.length ? 'Item 1 of ' + items.length + takeoverHint + ' · ' + stopHint : '';
     }
   } else if (!items.length) {
     subText = 'Add GIFs or images, then press Start.';
@@ -595,12 +609,13 @@ function refreshUI() {
   applyProgressTo(els.progress, els.progressBar, els.progressText, prog);
   applyProgressTo(els.saverProgress, els.saverProgressBar, els.saverProgressText, prog);
 
+  const stopFooter = fallbackOnly ? 'Double-click the GIF Deck key to stop it.' : 'Double-click any deck key to stop it.';
   if (activeTab === 'saver') {
-    els.footerHint.innerHTML = '<b>Tip:</b> Press any GIF key to start the screensaver. Press any deck key twice to stop it. With auto-start on, the playlist starts after the idle time.';
+    els.footerHint.innerHTML = '<b>Tip:</b> One <b>Full Deck GIF</b> key is enough. The screensaver takes over all 15 keys while it runs and returns to your profile when it stops. ' + stopFooter + ' With auto-start on, the playlist starts after the idle time.';
   } else if (saverActive) {
-    els.footerHint.innerHTML = '<b>Screensaver is on.</b> Press any deck key twice to stop it and return to your main GIF.';
+    els.footerHint.innerHTML = '<b>Screensaver is on.</b> ' + stopFooter + ' Then the main GIF returns.';
   } else {
-    els.footerHint.innerHTML = '<b>Tip:</b> Press any GIF key to start the screensaver, or use Pause for the main GIF. These settings apply to all 15 keys.';
+    els.footerHint.innerHTML = '<b>Tip:</b> Press any GIF key to start the screensaver, or use Pause for the main GIF. One key covers all 15 keys when the screensaver runs.';
   }
 }
 

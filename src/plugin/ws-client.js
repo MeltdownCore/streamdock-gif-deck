@@ -205,10 +205,36 @@ class WSClient {
     this.closeNotified = true;
     this.closed = true;
     if (this.socket) {
-      try { this.socket.end(); } catch (_) { /* ignore */ }
-      try { this.socket.destroy(); } catch (_) { /* ignore */ }
+      const sock = this.socket;
+      try { sock.end(); } catch (_) { /* ignore */ }
+      // End the socket after queued frames flush, then make sure a stuck
+      // socket cannot keep the process alive.
+      const timer = setTimeout(() => { try { sock.destroy(); } catch (_) { /* ignore */ } }, 200);
+      if (timer.unref) timer.unref();
+      sock.once('close', () => clearTimeout(timer));
     }
     if (this.handlers.onClose) this.handlers.onClose();
+  }
+
+  // Half-close after queued frames (for example a final switchToProfile) are
+  // flushed, then call back. Forces the socket closed after timeoutMs.
+  closeAfterFlush(timeoutMs, cb) {
+    if (this.closeNotified) { if (cb) cb(); return; }
+    const sock = this.socket;
+    this.closed = true;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { this.close(); } catch (_) { /* ignore */ }
+      if (cb) cb();
+    };
+    if (!sock || sock.destroyed) { finish(); return; }
+    const timer = setTimeout(() => { try { sock.destroy(); } catch (_) { /* ignore */ } finish(); }, Math.max(10, timeoutMs || 250));
+    if (timer.unref) timer.unref();
+    sock.once('close', finish);
+    try { sock.end(); } catch (_) { finish(); }
   }
 }
 

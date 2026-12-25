@@ -2,11 +2,11 @@
   "SDKVersion": 3,
   "Author": "Freebuff",
   "Name": "GIF Deck",
-  "Description": "Plays one animated GIF, or a looping full-deck screensaver playlist of GIFs, PNGs and JPGs, on a Soomfon Stream Controller (CN001). Auto-starts when idle; two key presses stop it.",
+  "Description": "Plays one animated GIF, or a looping full-deck screensaver playlist of GIFs, PNGs and JPGs, on a Soomfon Stream Controller (CN001). Add one Full Deck GIF key: the screensaver takes over all 15 keys while it runs, and a double-click stops it until the deck is idle again.",
   "Category": "GIF Deck",
   "Icon": "static/plugin-icon.png",
   "CategoryIcon": "static/category-icon.png",
-  "Version": "1.2.0",
+  "Version": "1.2.1",
   "URL": "https://github.com/MeltdownCore/streamdock-gif-deck",
   "CodePathWin": "plugin/index.js",
   "CodePathMac": "plugin/index.js",
@@ -26,11 +26,20 @@
   "Nodejs": {
     "Version": "20"
   },
+  "Profiles": [
+    {
+      "Name": "GIF Deck Screensaver",
+      "DeviceType": 2,
+      "ReadOnly": false,
+      "DontAutoSwitchWhenInstalled": true,
+      "AutoInstall": true
+    }
+  ],
   "Actions": [
     {
       "UUID": "com.freebuff.streamdock.gifdeck.tile",
       "Name": "Full Deck GIF",
-      "Tooltip": "Shows one GIF, or a screensaver playlist of GIFs and images, across the deck. Press a GIF key to start the screensaver; press any deck key twice to stop it.",
+      "Tooltip": "Shows one GIF, or a screensaver playlist of GIFs and images, across the deck. One key is enough: the screensaver takes over all 15 keys. Double-click any deck key to stop it.",
       "Icon": "static/action-icon.png",
       "PropertyInspectorPath": "propertyInspector/index.html",
       "Controllers": [

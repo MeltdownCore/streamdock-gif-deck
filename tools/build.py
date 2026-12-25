@@ -32,6 +32,9 @@ PLUGIN_ID = "com.freebuff.streamdock.gifdeck"
 PLUGIN_FOLDER = PLUGIN_ID + ".sdPlugin"
 ACTION_UUID = "com.freebuff.streamdock.gifdeck.tile"
 SCENE_NAME = "GIF Deck.streamDockProfile"
+TAKEOVER_PROFILE_NAME = "GIF Deck Screensaver"
+TAKEOVER_PROFILE_FILE = TAKEOVER_PROFILE_NAME + ".streamDockProfile"
+TAKEOVER_RELEASE_NAME = "GIF-Deck-Screensaver.streamDockProfile"
 PLUGIN_OUT = ROOT / PLUGIN_FOLDER
 ZIP_NAME = "GIF-Deck-Plugin.zip"
 FIXED_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
@@ -82,7 +85,7 @@ def random_scene_page_id():
     return "-".join("".join(rng.choice(alphabet) for _ in range(n)) for n in chunks) + ".sdProfile"
 
 
-def build_scene_manifest():
+def build_scene_manifest(name="GIF Deck"):
     page_id = random_scene_page_id()
     actions = {}
     for row in range(3):
@@ -102,7 +105,7 @@ def build_scene_manifest():
         "DeviceModel": "20GBA9901",
         "DeviceSerialNumber": "",
         "DeviceUUID": "CN001V3Device",
-        "Name": "GIF Deck",
+        "Name": name,
         "Pages": {"Current": page_id, "Pages": [page_id]},
         "Version": "1.0",
     }
@@ -120,8 +123,8 @@ def write_zip_entry(zf, arcname, data=None, is_dir=False):
         zf.writestr(info, data)
 
 
-def make_scene(path):
-    manifest = build_scene_manifest()
+def make_scene(path, name="GIF Deck"):
+    manifest = build_scene_manifest(name)
     data = json.dumps(manifest, indent=1, ensure_ascii=False).encode("utf-8")
     path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
@@ -211,11 +214,35 @@ def validate():
     for field in ("Icon",):
         check((PLUGIN_OUT / manifest[field]).exists(), f"missing manifest {field}: {manifest.get(field)}")
     check((PLUGIN_OUT / manifest["CategoryIcon"]).exists(), "missing category icon")
+    profiles = manifest.get("Profiles")
+    check(isinstance(profiles, list) and len(profiles) == 1, "manifest must declare one bundled profile")
+    profile_entry = profiles[0] if isinstance(profiles, list) and profiles else {}
+    check(profile_entry.get("Name") == TAKEOVER_PROFILE_NAME, "bundled profile Name mismatch")
+    check(profile_entry.get("DeviceType") == 2, "bundled profile DeviceType must be 2")
+    check(profile_entry.get("AutoInstall", True) is True, "bundled profile AutoInstall must be true")
+    check(profile_entry.get("ReadOnly") is False, "bundled profile ReadOnly must be false")
+    bundled_profile = PLUGIN_OUT / TAKEOVER_PROFILE_FILE
+    check(bundled_profile.exists(), "bundled profile file is missing from the plugin folder")
+    for extra_copy in (RELEASE / TAKEOVER_PROFILE_FILE, RELEASE / TAKEOVER_RELEASE_NAME):
+        check(extra_copy.exists(), f"release profile copy is missing: {extra_copy.name}")
+        if extra_copy.exists() and bundled_profile.exists():
+            check(extra_copy.read_bytes() == bundled_profile.read_bytes(),
+                  f"release profile copy differs from the plugin profile: {extra_copy.name}")
+    if bundled_profile.exists():
+        profile_scene = read_json_from_zip(bundled_profile, "manifest.json")
+        check(profile_scene.get("Name") == TAKEOVER_PROFILE_NAME, "bundled profile scene Name mismatch")
+        profile_actions = profile_scene.get("Actions", {})
+        check(len(profile_actions) == 15, "bundled profile must place exactly 15 keys")
+        check(all(entry.get("UUID") == ACTION_UUID for entry in profile_actions.values()),
+              "bundled profile keys must all use the GIF Deck action")
     for field in ("CodePathWin", "CodePathMac"):
         check((PLUGIN_OUT / manifest[field]).exists(), f"missing {field}: {manifest.get(field)}")
     check((PLUGIN_OUT / action.get("PropertyInspectorPath", "")).exists(), "missing property inspector")
     check((PLUGIN_OUT / action["Icon"]).exists(), "missing action icon")
     check((PLUGIN_OUT / action["States"][0]["Image"]).exists(), "missing state image")
+    bundle_text = (PLUGIN_OUT / "plugin" / "index.js").read_text(encoding="utf-8", errors="replace")
+    for leak in {str(ROOT), str(SRC), ROOT.as_posix(), SRC.as_posix()}:
+        check(leak not in bundle_text, f"bundle contains the build machine path: {leak}")
     check((PLUGIN_OUT / "static" / "demo.gif").read_bytes()[:6] in (b"GIF87a", b"GIF89a"), "demo.gif is not a GIF")
     for r in range(3):
         for c in range(5):
@@ -253,6 +280,7 @@ def validate():
             check(f"{PLUGIN_FOLDER}/manifest.json" in names, "release ZIP lacks manifest.json")
             check(f"{PLUGIN_FOLDER}/plugin/index.js" in names, "release ZIP lacks plugin/index.js")
             check(f"{PLUGIN_FOLDER}/extras/{SCENE_NAME}" in names, "release ZIP lacks the scene file")
+            check(f"{PLUGIN_FOLDER}/{TAKEOVER_PROFILE_FILE}" in names, "release ZIP lacks the bundled screensaver profile")
             check(not any("/log/" in n for n in names), "release ZIP must not include log files")
 
     check((PREVIEW / "device-preview.png").exists(), "preview/device-preview.png missing")
@@ -279,8 +307,13 @@ def main():
     bundle_backend()
 
     scene_zip = RELEASE / SCENE_NAME
-    make_scene(scene_zip)
+    make_scene(scene_zip, "GIF Deck")
     shutil.copyfile(scene_zip, PLUGIN_OUT / "extras" / SCENE_NAME)
+
+    takeover_zip = RELEASE / TAKEOVER_PROFILE_FILE
+    make_scene(takeover_zip, TAKEOVER_PROFILE_NAME)
+    shutil.copyfile(takeover_zip, PLUGIN_OUT / TAKEOVER_PROFILE_FILE)
+    shutil.copyfile(takeover_zip, RELEASE / TAKEOVER_RELEASE_NAME)
 
     zip_path = RELEASE / ZIP_NAME
     file_count = make_plugin_zip(zip_path, PLUGIN_OUT)
@@ -295,7 +328,7 @@ def main():
     validate()
     print("")
     print("Build complete:")
-    for p in (zip_path, RELEASE / PLUGIN_FOLDER, scene_zip):
+    for p in (zip_path, RELEASE / PLUGIN_FOLDER, scene_zip, takeover_zip, RELEASE / TAKEOVER_RELEASE_NAME):
         print(f"  {p.relative_to(ROOT)}  ({p.stat().st_size / 1024:.1f} KB)")
     for name in ("device-preview.png", "panel-demo.png"):
         p = PREVIEW / name

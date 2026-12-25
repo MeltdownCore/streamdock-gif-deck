@@ -222,15 +222,60 @@ var require_ws_client = __commonJS(function(exports2, module2) {
       this.closeNotified = true;
       this.closed = true;
       if (this.socket) {
+        const sock = this.socket;
         try {
-          this.socket.end();
+          sock.end();
         } catch (_) {}
-        try {
-          this.socket.destroy();
-        } catch (_) {}
+        const timer = setTimeout(() => {
+          try {
+            sock.destroy();
+          } catch (_) {}
+        }, 200);
+        if (timer.unref)
+          timer.unref();
+        sock.once("close", () => clearTimeout(timer));
       }
       if (this.handlers.onClose)
         this.handlers.onClose();
+    }
+    closeAfterFlush(timeoutMs, cb) {
+      if (this.closeNotified) {
+        if (cb)
+          cb();
+        return;
+      }
+      const sock = this.socket;
+      this.closed = true;
+      let done = false;
+      const finish = () => {
+        if (done)
+          return;
+        done = true;
+        clearTimeout(timer);
+        try {
+          this.close();
+        } catch (_) {}
+        if (cb)
+          cb();
+      };
+      if (!sock || sock.destroyed) {
+        finish();
+        return;
+      }
+      const timer = setTimeout(() => {
+        try {
+          sock.destroy();
+        } catch (_) {}
+        finish();
+      }, Math.max(10, timeoutMs || 250));
+      if (timer.unref)
+        timer.unref();
+      sock.once("close", finish);
+      try {
+        sock.end();
+      } catch (_) {
+        finish();
+      }
     }
   }
   module2.exports = { WSClient };
@@ -5382,7 +5427,6 @@ var require_image_engine = __commonJS(function(exports2, module2) {
 });
 
 // src/plugin/index.js
-var __dirname = "C:\\Users\\rodsi\\.config\\freebuff-desktop\\local-projects\\a280927d-ac92-499b-a0b7-ba93737bd6f2\\gif-deck\\src\\plugin";
 var fs = require("fs");
 var path = require("path");
 var os = require("os");
@@ -5398,7 +5442,7 @@ var {
   buildFrames
 } = require_gif_engine();
 var { detectMediaFormat, inspectImage, buildStillFrames } = require_image_engine();
-var VERSION = "1.2.0";
+var VERSION = "1.2.1";
 var STATE_VERSION = 3;
 var TILE_UUID = "com.freebuff.streamdock.gifdeck.tile";
 var FALLBACK_PLUGIN_UUID = "com.freebuff.streamdock.gifdeck";
@@ -5412,11 +5456,29 @@ var DEFAULT_SAVER_INTERVAL_SEC = 60;
 var SAVER_IDLE_MINUTES = Object.freeze([1, 2, 3, 4, 5]);
 var DEFAULT_SAVER_IDLE_MINUTES = 2;
 var SAVER_PRESSES_TO_STOP = 2;
-var PRESS_DEDUPE_MS = 250;
-var START_PRESS_LOCK_MS = 350;
-var BACKGROUND_MIN_INTERVAL_MS = 50;
+var DOUBLE_PRESS_MS = 700;
+var SIGNAL_DEDUPE_MS = 120;
+var TAKEOVER_TIMEOUT_MS = 1500;
+var TAKEOVER_KICK_MS = 120;
+var RESTORE_RETRY_MS = 700;
+var RESTORE_MAX_ATTEMPTS = 3;
+var SCREENSAVER_PROFILE_NAME = "GIF Deck Screensaver";
 var MEDIA_EXT = Object.freeze({ gif: "gif", png: "png", jpeg: "jpg" });
-var PLUGIN_ROOT = process.env.GIFDECK_PLUGIN_ROOT ? path.resolve(process.env.GIFDECK_PLUGIN_ROOT) : path.resolve(__dirname, "..");
+function findPluginRoot() {
+  if (process.env.GIFDECK_PLUGIN_ROOT)
+    return path.resolve(process.env.GIFDECK_PLUGIN_ROOT);
+  const script = process.argv[1] ? path.resolve(process.argv[1]) : "";
+  if (script) {
+    const dir = path.dirname(script);
+    if (path.basename(dir).toLowerCase() === "plugin")
+      return path.dirname(dir);
+    if (fs.existsSync(path.join(dir, "manifest.json")))
+      return dir;
+    return path.dirname(dir);
+  }
+  return path.resolve(".");
+}
+var PLUGIN_ROOT = findPluginRoot();
 var LOG_DIR = path.join(PLUGIN_ROOT, "plugin", "log");
 var LOG_FILE = path.join(LOG_DIR, "plugin.log");
 var STATIC_DIR = path.join(PLUGIN_ROOT, "static");
@@ -5631,10 +5693,22 @@ var saverIndex = 0;
 var saverTimer = null;
 var saverDueAt = 0;
 var saverPresses = 0;
-var saverPressLockedUntil = 0;
-var lastBackgroundAt = 0;
+var saverPressResetTimer = null;
+var lastSaverPressAt = 0;
+var lastSaverSignalAt = 0;
+var lastSaverSignalSource = "";
+var takeoverState = "off";
+var takeoverTimer = null;
+var takeoverKickTimer = null;
+var takeoverDevices = new Set;
+var takeoverOldGone = false;
+var takeoverOldContexts = new Set;
+var restorePending = false;
+var restoreDevices = new Set;
+var restoreExpectedContexts = new Set;
+var restoreAttempts = 0;
+var restoreRetryTimer = null;
 var saverBlocked = false;
-var backgroundDevices = new Set;
 var registeredDevices = new Set;
 var lastActivityAt = Date.now();
 var idleTimer = null;
@@ -5791,7 +5865,9 @@ function buildStatus() {
       idleRemainingMs: !screensaverActive && saver.autoStart && idleTimer ? Math.max(0, lastActivityAt + idleTimeoutMs() - Date.now()) : 0,
       pressCount: saverOn ? saverPresses : 0,
       pressesToStop: SAVER_PRESSES_TO_STOP,
-      fullDeckBackground: saverOn && saverNeedsBackground(),
+      doublePressMs: DOUBLE_PRESS_MS,
+      profileTakeover: !screensaverActive ? "off" : takeoverState,
+      fullDeckProfile: saverOn && (takeoverState === "pending" || takeoverState === "active"),
       items: saver.items.map((it) => ({
         id: it.id,
         name: it.name,
@@ -5897,11 +5973,9 @@ function paintContext(inst, frameIdx) {
   sendImage(inst.context, image);
   return true;
 }
-function paintAll(frameIdx, opts) {
+function paintAll(frameIdx) {
   if (!frameSet)
     return;
-  if (screensaverActive)
-    sendBackgroundFrame(frameIdx, !!(opts && opts.force));
   for (const inst of instances.values())
     paintContext(inst, frameIdx);
 }
@@ -6041,12 +6115,13 @@ function saverDeviceIds() {
   }
   return [...ids];
 }
-function saverNeedsBackground() {
-  if (!screensaverActive)
-    return false;
+function deckCoverage() {
   const cfg = computeDeckConfig();
-  const cov = computeCoverage(cfg);
-  return cov.used < cov.total;
+  return computeCoverage(cfg);
+}
+function hasFullOwnCoverage() {
+  const cov = deckCoverage();
+  return cov.total > 0 && cov.used >= cov.total;
 }
 function isOurDeckMsg(msg) {
   if (!msg || !msg.device)
@@ -6058,55 +6133,205 @@ function isOurDeckMsg(msg) {
   }
   return false;
 }
+function instanceContextForDevice(device) {
+  for (const inst of instances.values()) {
+    if (inst.isKeypad && inst.device === device)
+      return inst.context;
+  }
+  return "";
+}
 function registerSaverDevice(device) {
   if (!device || saverBlocked || !ws || ws.closed || registeredDevices.has(device))
     return;
+  const context = instanceContextForDevice(device);
+  if (!context)
+    return;
   registeredDevices.add(device);
-  ws.send(JSON.stringify({ event: "registrationScreenSaverEvent", device, context: PLUGIN_UUID }));
+  ws.send(JSON.stringify({ event: "registrationScreenSaverEvent", device, context }));
 }
 function registerSaverDevicesForActive() {
-  if (!screensaverActive || !saverNeedsBackground())
+  if (!screensaverActive)
+    return;
+  if (takeoverState === "off" && hasFullOwnCoverage())
     return;
   for (const device of saverDeviceIds())
     registerSaverDevice(device);
 }
-function sendBackgroundFrame(frameIdx, force) {
-  if (!screensaverActive || !frameSet || !ws || ws.closed)
-    return false;
-  if (!saverNeedsBackground())
-    return false;
-  const frame = frameSet.frames[frameIdx];
-  if (!frame || !frame.panelImage)
-    return false;
-  const now = Date.now();
-  if (!force && now - lastBackgroundAt < BACKGROUND_MIN_INTERVAL_MS)
-    return false;
-  lastBackgroundAt = now;
-  for (const device of saverDeviceIds()) {
-    registerSaverDevice(device);
-    backgroundDevices.add(device);
-    ws.send(JSON.stringify({
-      event: "setBackground",
-      device,
-      payload: { image: frame.panelImage, clearIcon: true }
-    }));
+function takeoverTimeoutMs() {
+  const override = Number(process.env.GIFDECK_TEST_TAKEOVER_MS);
+  if (Number.isFinite(override) && override >= 50)
+    return Math.floor(override);
+  return TAKEOVER_TIMEOUT_MS;
+}
+function clearTakeoverTimer() {
+  if (takeoverTimer) {
+    clearTimeout(takeoverTimer);
+    takeoverTimer = null;
   }
+}
+function clearTakeoverKick() {
+  if (takeoverKickTimer) {
+    clearTimeout(takeoverKickTimer);
+    takeoverKickTimer = null;
+  }
+}
+function clearTakeoverState() {
+  clearTakeoverTimer();
+  clearTakeoverKick();
+  takeoverState = "off";
+  takeoverDevices = new Set;
+  takeoverOldGone = false;
+  takeoverOldContexts = new Set;
+}
+function resetSaverPressState() {
+  saverPresses = 0;
+  lastSaverPressAt = 0;
+  lastSaverSignalAt = 0;
+  lastSaverSignalSource = "";
+  if (saverPressResetTimer) {
+    clearTimeout(saverPressResetTimer);
+    saverPressResetTimer = null;
+  }
+}
+function sendProfileSwitch(device, profile) {
+  if (!ws || ws.closed || !device)
+    return false;
+  ws.send(JSON.stringify({
+    event: "switchToProfile",
+    context: PLUGIN_UUID,
+    device,
+    payload: { profile: profile || "" }
+  }));
   return true;
 }
-function stopBackgroundAll() {
-  if (ws && !ws.closed) {
-    for (const device of backgroundDevices) {
-      ws.send(JSON.stringify({ event: "stopBackground", device, payload: { clearIcon: true } }));
-    }
+function requestDeckTakeover() {
+  clearTakeoverKick();
+  if (!screensaverActive || takeoverState !== "off")
+    return false;
+  if (!ws || ws.closed)
+    return false;
+  if (hasFullOwnCoverage())
+    return false;
+  const devices = [];
+  for (const device of saverDeviceIds()) {
+    if (instanceContextForDevice(device))
+      devices.push(device);
   }
-  backgroundDevices.clear();
-  lastBackgroundAt = 0;
+  if (!devices.length)
+    return false;
+  const before = new Set(instances.keys());
+  let sent = 0;
+  for (const device of devices) {
+    if (sendProfileSwitch(device, SCREENSAVER_PROFILE_NAME))
+      sent++;
+  }
+  if (!sent)
+    return false;
+  takeoverState = "pending";
+  takeoverDevices = new Set(devices);
+  takeoverOldGone = false;
+  takeoverOldContexts = before;
+  clearTakeoverTimer();
+  takeoverTimer = setTimeout(() => {
+    takeoverTimer = null;
+    if (!screensaverActive || takeoverState !== "pending")
+      return;
+    takeoverState = "unavailable";
+    log(`Screensaver profile was not applied (${SCREENSAVER_PROFILE_NAME}); the saver covers GIF Deck keys only`);
+    broadcastStatus();
+  }, takeoverTimeoutMs());
+  log(`Screensaver profile switch requested (${SCREENSAVER_PROFILE_NAME}) for ${devices.join(", ")}`);
+  return true;
+}
+function scheduleTakeoverCheck() {
+  if (!screensaverActive || takeoverState !== "off")
+    return;
+  clearTakeoverKick();
+  takeoverKickTimer = setTimeout(() => {
+    takeoverKickTimer = null;
+    if (!screensaverActive || takeoverState !== "off")
+      return;
+    requestDeckTakeover();
+  }, TAKEOVER_KICK_MS);
+}
+function markDeckTakeoverActive(reason) {
+  if (!screensaverActive || takeoverState !== "pending" && takeoverState !== "unavailable")
+    return;
+  clearTakeoverTimer();
+  takeoverState = "active";
+  takeoverOldGone = false;
+  for (const device of takeoverDevices)
+    registeredDevices.delete(device);
+  log(`Screensaver profile is active (${reason || "host switched"})`);
+  registerSaverDevicesForActive();
+  broadcastStatus();
+}
+function clearRestoreRetry() {
+  if (restoreRetryTimer) {
+    clearTimeout(restoreRetryTimer);
+    restoreRetryTimer = null;
+  }
+}
+function clearRestoreState() {
+  clearRestoreRetry();
+  restorePending = false;
+  restoreDevices = new Set;
+  restoreExpectedContexts = new Set;
+  restoreAttempts = 0;
+}
+function confirmRestore(reason) {
+  if (!restorePending)
+    return;
+  log(`Screensaver profile restored (${reason || "user keys returned"})`);
+  clearRestoreState();
+}
+function sendRestoreAttempt() {
+  if (!restorePending)
+    return;
+  restoreAttempts += 1;
+  for (const device of restoreDevices)
+    sendProfileSwitch(device, "");
+  log(`Screensaver profile restore requested for ${[...restoreDevices].join(", ")} (attempt ${restoreAttempts}/${RESTORE_MAX_ATTEMPTS})`);
+  clearRestoreRetry();
+  restoreRetryTimer = setTimeout(() => {
+    restoreRetryTimer = null;
+    if (!restorePending)
+      return;
+    if (restoreAttempts < RESTORE_MAX_ATTEMPTS) {
+      sendRestoreAttempt();
+      return;
+    }
+    restoreRetryTimer = setTimeout(() => {
+      restoreRetryTimer = null;
+      if (!restorePending)
+        return;
+      log("Screensaver profile restore was not confirmed; clear the pending restore");
+      clearRestoreState();
+    }, RESTORE_RETRY_MS);
+  }, RESTORE_RETRY_MS);
+}
+function beginRestore() {
+  if (takeoverState !== "pending" && takeoverState !== "active")
+    return false;
+  if (!takeoverDevices.size)
+    return false;
+  clearRestoreRetry();
+  restorePending = true;
+  restoreDevices = new Set(takeoverDevices);
+  restoreExpectedContexts = new Set(takeoverOldContexts);
+  restoreAttempts = 0;
+  sendRestoreAttempt();
+  return true;
 }
 function endSaverDisplay() {
+  const wasActive = screensaverActive;
   screensaverActive = false;
-  saverPresses = 0;
-  saverPressLockedUntil = 0;
-  stopBackgroundAll();
+  resetSaverPressState();
+  if (wasActive) {
+    beginRestore();
+    registeredDevices.clear();
+  }
+  clearTakeoverState();
 }
 function firstAvailableSaverIndex(start) {
   const items = state.saver.items;
@@ -6422,7 +6647,7 @@ async function rebuild(reason) {
         }
       },
       isCancelled: () => handle.cancelled || seq !== buildSeq
-    }, { panelImage: showingSaver && saverNeedsBackground() });
+    }, {});
     if (seq !== buildSeq || handle.cancelled) {
       return { ok: false, cancelled: true, message: "Cancelled" };
     }
@@ -6451,13 +6676,14 @@ async function rebuild(reason) {
       deferTimers = true;
       scheduleGeometryRebuild(0);
     } else if (!runtimePaused) {
-      startPlayback(true, { force: showingSaver });
+      startPlayback(true);
     } else {
       paintAll(currentFrameIndex);
     }
     if (showingSaver) {
       stopIdleTimer();
       registerSaverDevicesForActive();
+      scheduleTakeoverCheck();
       if (!deferTimers)
         scheduleSaverTick();
     } else {
@@ -6551,8 +6777,8 @@ function applyStoredState(next, reason) {
     screensaverActive = true;
     saverIndex = idx;
     if (!wasActive) {
-      saverPresses = 0;
-      saverPressLockedUntil = 0;
+      resetSaverPressState();
+      clearTakeoverState();
     }
   } else {
     endSaverDisplay();
@@ -6829,7 +7055,7 @@ async function finishPlaylistUpload(job, buffer) {
   const item = { id, name: job.name, ...meta };
   try {
     const cfg = computeDeckConfig();
-    await buildMediaFrames(buffer, state.options, { cols: cfg.cols, rows: cfg.rows, tileSize: cfg.tileSize }, {}, { panelImage: true });
+    await buildMediaFrames(buffer, state.options, { cols: cfg.cols, rows: cfg.rows, tileSize: cfg.tileSize }, {});
   } catch (err) {
     return fail(humanizeError(err));
   }
@@ -6924,12 +7150,21 @@ function startScreensaver(source) {
   screensaverActive = true;
   runtimePaused = false;
   saverIndex = first;
-  saverPresses = source === "deck" ? 1 : 0;
-  saverPressLockedUntil = source === "deck" ? Date.now() + START_PRESS_LOCK_MS : 0;
-  lastBackgroundAt = 0;
+  resetSaverPressState();
+  clearTakeoverState();
+  if (source === "deck") {
+    const now = Date.now();
+    saverPresses = 1;
+    lastSaverPressAt = now;
+    lastSaverSignalAt = now;
+    lastSaverSignalSource = "keyUp";
+    scheduleSaverPressReset();
+  }
   stopIdleTimer();
+  clearRestoreState();
   registerSaverDevicesForActive();
   log(`Screensaver started (${source || "panel"})`);
+  scheduleTakeoverCheck();
   rebuild("screensaver-start");
   return { ok: true };
 }
@@ -7162,22 +7397,47 @@ function tileSizeFromPayload(payload) {
     size = Math.min(w, h);
   return Math.max(LIMITS.minTile, Math.min(LIMITS.maxTile, size));
 }
+function scheduleSaverPressReset() {
+  if (saverPressResetTimer) {
+    clearTimeout(saverPressResetTimer);
+    saverPressResetTimer = null;
+  }
+  if (!screensaverActive || saverPresses <= 0)
+    return;
+  const wait = Math.max(0, lastSaverPressAt + DOUBLE_PRESS_MS - Date.now());
+  saverPressResetTimer = setTimeout(() => {
+    saverPressResetTimer = null;
+    if (!screensaverActive)
+      return;
+    if (Date.now() < lastSaverPressAt + DOUBLE_PRESS_MS) {
+      scheduleSaverPressReset();
+      return;
+    }
+    saverPresses = 0;
+    broadcastStatus();
+  }, wait + 10);
+}
 function handleSaverPress(source) {
   if (!screensaverActive)
     return false;
   const now = Date.now();
-  if (now < saverPressLockedUntil)
+  if (lastSaverSignalAt && now - lastSaverSignalAt < SIGNAL_DEDUPE_MS && source !== lastSaverSignalSource) {
+    lastSaverSignalAt = now;
     return false;
-  saverPressLockedUntil = now + PRESS_DEDUPE_MS;
+  }
+  lastSaverSignalAt = now;
+  lastSaverSignalSource = source;
+  if (saverPresses > 0 && now - lastSaverPressAt > DOUBLE_PRESS_MS)
+    saverPresses = 0;
   saverPresses += 1;
+  lastSaverPressAt = now;
   if (saverPresses >= SAVER_PRESSES_TO_STOP) {
     log(`Screensaver stop press (${source})`);
     stopScreensaverInternal("screensaver-wake");
     return true;
   }
+  scheduleSaverPressReset();
   log(`Screensaver press ${saverPresses}/${SAVER_PRESSES_TO_STOP} (${source})`);
-  if (frameSet && phase === "ready")
-    paintAll(currentFrameIndex, { force: true });
   broadcastStatus();
   return true;
 }
@@ -7212,22 +7472,11 @@ function syncDeck(newInstance) {
       paintOrSplash(newInstance);
     return;
   }
-  if (screensaverActive) {
-    if (saverNeedsBackground()) {
-      const currentFrame = frameSet.frames[currentFrameIndex];
-      if (!currentFrame || !currentFrame.panelImage) {
-        rebuild("screensaver-background");
-        return;
-      }
-      paintAll(currentFrameIndex, { force: !!newInstance });
-    } else {
-      stopBackgroundAll();
-      if (newInstance)
-        paintOrSplash(newInstance);
-    }
-  } else if (newInstance) {
+  if (newInstance) {
     paintOrSplash(newInstance);
   }
+  if (screensaverActive)
+    registerSaverDevicesForActive();
   if (hasPlayableInstances()) {
     if (!runtimePaused && !playTimer && frameSet.frames.length > 1)
       startPlayback(false);
@@ -7265,21 +7514,34 @@ function onWillAppear(msg) {
     isKeypad: true
   };
   instances.set(inst.context, inst);
+  if (restorePending && restoreExpectedContexts.has(inst.context))
+    confirmRestore("user keys returned");
   if (geometryTimer) {
     clearTimeout(geometryTimer);
     geometryTimer = null;
   }
-  if (screensaverActive && saverNeedsBackground())
-    registerSaverDevice(inst.device);
   syncDeck(inst);
+  if (screensaverActive) {
+    registerSaverDevice(inst.device);
+    const newDuringPending = takeoverState === "pending" && !takeoverOldContexts.has(inst.context);
+    const lateSwitch = takeoverState === "unavailable" && takeoverOldGone && !takeoverOldContexts.has(inst.context);
+    if (newDuringPending || lateSwitch)
+      markDeckTakeoverActive("host switched");
+    else
+      scheduleTakeoverCheck();
+  }
   resetIdle("key-appear");
   broadcastStatus();
 }
 function onWillDisappear(msg) {
   if (!msg.context)
     return;
-  if (!instances.delete(String(msg.context)))
+  const context = String(msg.context);
+  if (!instances.delete(context))
     return;
+  if ((takeoverState === "pending" || takeoverState === "unavailable") && takeoverOldContexts.has(context)) {
+    takeoverOldGone = true;
+  }
   syncDeck(null);
   resetIdle("key-remove");
   broadcastStatus();
@@ -7353,10 +7615,8 @@ function onMessage(raw) {
       registerDevice(msg.device, msg.deviceInfo);
       break;
     case "deviceDidDisconnect":
-      if (msg.device) {
+      if (msg.device)
         registeredDevices.delete(String(msg.device));
-        backgroundDevices.delete(String(msg.device));
-      }
       break;
     case "propertyInspectorDidAppear":
       onPropertyInspectorDidAppear(msg);
@@ -7391,16 +7651,42 @@ function shutdown() {
   stopTimer();
   stopSaverTimer();
   stopIdleTimer();
-  stopBackgroundAll();
+  resetSaverPressState();
+  const restoreIds = new Set;
+  if (screensaverActive && (takeoverState === "pending" || takeoverState === "active")) {
+    for (const device of takeoverDevices)
+      restoreIds.add(device);
+  }
+  if (restorePending) {
+    for (const device of restoreDevices)
+      restoreIds.add(device);
+  }
+  let restoreSent = false;
+  for (const device of restoreIds) {
+    if (sendProfileSwitch(device, ""))
+      restoreSent = true;
+  }
+  if (restoreSent)
+    log(`Screensaver profile restore requested on shutdown for ${[...restoreIds].join(", ")}`);
+  clearTakeoverState();
+  clearRestoreState();
   if (geometryTimer)
     clearTimeout(geometryTimer);
   if (buildHandle)
     buildHandle.cancelled = true;
-  try {
-    if (ws)
-      ws.close();
-  } catch (_) {}
-  setTimeout(() => process.exit(0), 30);
+  const exitNow = () => setTimeout(() => process.exit(0), 0);
+  if (ws) {
+    if (restoreSent)
+      ws.closeAfterFlush(250, exitNow);
+    else {
+      try {
+        ws.close();
+      } catch (_) {}
+      exitNow();
+    }
+  } else {
+    exitNow();
+  }
 }
 process.on("uncaughtException", (err) => log("Uncaught exception:", err));
 process.on("unhandledRejection", (err) => log("Unhandled rejection:", err));

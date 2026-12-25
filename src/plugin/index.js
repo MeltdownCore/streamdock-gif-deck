@@ -25,7 +25,7 @@ const {
 } = require('./gif-engine');
 const { detectMediaFormat, inspectImage, buildStillFrames } = require('./image-engine');
 
-const VERSION = '1.2.0';
+const VERSION = '1.2.1';
 const STATE_VERSION = 3;
 const TILE_UUID = 'com.freebuff.streamdock.gifdeck.tile';
 const FALLBACK_PLUGIN_UUID = 'com.freebuff.streamdock.gifdeck';
@@ -39,14 +39,30 @@ const DEFAULT_SAVER_INTERVAL_SEC = 60;
 const SAVER_IDLE_MINUTES = Object.freeze([1, 2, 3, 4, 5]);
 const DEFAULT_SAVER_IDLE_MINUTES = 2;
 const SAVER_PRESSES_TO_STOP = 2;
-const PRESS_DEDUPE_MS = 250;
-const START_PRESS_LOCK_MS = 350;
-const BACKGROUND_MIN_INTERVAL_MS = 50;
+const DOUBLE_PRESS_MS = 700;
+const SIGNAL_DEDUPE_MS = 120;
+const TAKEOVER_TIMEOUT_MS = 1500;
+const TAKEOVER_KICK_MS = 120;
+const RESTORE_RETRY_MS = 700;
+const RESTORE_MAX_ATTEMPTS = 3;
+const SCREENSAVER_PROFILE_NAME = 'GIF Deck Screensaver';
 const MEDIA_EXT = Object.freeze({ gif: 'gif', png: 'png', jpeg: 'jpg' });
 
-const PLUGIN_ROOT = process.env.GIFDECK_PLUGIN_ROOT
-  ? path.resolve(process.env.GIFDECK_PLUGIN_ROOT)
-  : path.resolve(__dirname, '..');
+// Find the installed plugin folder at run time. A bundled script must not use
+// the build machine path, because the plugin is copied to another folder.
+function findPluginRoot() {
+  if (process.env.GIFDECK_PLUGIN_ROOT) return path.resolve(process.env.GIFDECK_PLUGIN_ROOT);
+  const script = process.argv[1] ? path.resolve(process.argv[1]) : '';
+  if (script) {
+    const dir = path.dirname(script);
+    if (path.basename(dir).toLowerCase() === 'plugin') return path.dirname(dir);
+    if (fs.existsSync(path.join(dir, 'manifest.json'))) return dir;
+    return path.dirname(dir);
+  }
+  return path.resolve('.');
+}
+
+const PLUGIN_ROOT = findPluginRoot();
 const LOG_DIR = path.join(PLUGIN_ROOT, 'plugin', 'log');
 const LOG_FILE = path.join(LOG_DIR, 'plugin.log');
 const STATIC_DIR = path.join(PLUGIN_ROOT, 'static');
@@ -270,10 +286,22 @@ let saverIndex = 0;
 let saverTimer = null;
 let saverDueAt = 0;
 let saverPresses = 0;
-let saverPressLockedUntil = 0;
-let lastBackgroundAt = 0;
+let saverPressResetTimer = null;
+let lastSaverPressAt = 0;
+let lastSaverSignalAt = 0;
+let lastSaverSignalSource = '';
+let takeoverState = 'off'; // off | pending | active | unavailable
+let takeoverTimer = null;
+let takeoverKickTimer = null;
+let takeoverDevices = new Set();
+let takeoverOldGone = false;
+let takeoverOldContexts = new Set();
+let restorePending = false;
+let restoreDevices = new Set();
+let restoreExpectedContexts = new Set();
+let restoreAttempts = 0;
+let restoreRetryTimer = null;
 let saverBlocked = false;
-const backgroundDevices = new Set();
 const registeredDevices = new Set();
 let lastActivityAt = Date.now();
 let idleTimer = null;
@@ -433,7 +461,9 @@ function buildStatus() {
         : 0,
       pressCount: saverOn ? saverPresses : 0,
       pressesToStop: SAVER_PRESSES_TO_STOP,
-      fullDeckBackground: saverOn && saverNeedsBackground(),
+      doublePressMs: DOUBLE_PRESS_MS,
+      profileTakeover: !screensaverActive ? 'off' : takeoverState,
+      fullDeckProfile: saverOn && (takeoverState === 'pending' || takeoverState === 'active'),
       items: saver.items.map((it) => ({
         id: it.id,
         name: it.name,
@@ -536,9 +566,8 @@ function paintContext(inst, frameIdx) {
   return true;
 }
 
-function paintAll(frameIdx, opts) {
+function paintAll(frameIdx) {
   if (!frameSet) return;
-  if (screensaverActive) sendBackgroundFrame(frameIdx, !!(opts && opts.force));
   for (const inst of instances.values()) paintContext(inst, frameIdx);
 }
 
@@ -682,13 +711,14 @@ function saverDeviceIds() {
   return [...ids];
 }
 
-// The full-deck background is only needed when some keys on the deck do not
-// run Full Deck GIF. With 15/15 keys, the normal tile mode already covers all keys.
-function saverNeedsBackground() {
-  if (!screensaverActive) return false;
+function deckCoverage() {
   const cfg = computeDeckConfig();
-  const cov = computeCoverage(cfg);
-  return cov.used < cov.total;
+  return computeCoverage(cfg);
+}
+
+function hasFullOwnCoverage() {
+  const cov = deckCoverage();
+  return cov.total > 0 && cov.used >= cov.total;
 }
 
 function isOurDeckMsg(msg) {
@@ -700,57 +730,193 @@ function isOurDeckMsg(msg) {
   return false;
 }
 
+function instanceContextForDevice(device) {
+  for (const inst of instances.values()) {
+    if (inst.isKeypad && inst.device === device) return inst.context;
+  }
+  return '';
+}
+
 function registerSaverDevice(device) {
   if (!device || saverBlocked || !ws || ws.closed || registeredDevices.has(device)) return;
+  const context = instanceContextForDevice(device);
+  if (!context) return;
   registeredDevices.add(device);
-  ws.send(JSON.stringify({ event: 'registrationScreenSaverEvent', device, context: PLUGIN_UUID }));
+  ws.send(JSON.stringify({ event: 'registrationScreenSaverEvent', device, context }));
 }
 
 function registerSaverDevicesForActive() {
-  if (!screensaverActive || !saverNeedsBackground()) return;
+  if (!screensaverActive) return;
+  // A full 15-key deck plays on its own tiles without host screen saver events.
+  if (takeoverState === 'off' && hasFullOwnCoverage()) return;
   for (const device of saverDeviceIds()) registerSaverDevice(device);
 }
 
-// Send the current full-panel frame to the host background layer. The host
-// clears the key icons (clearIcon) while the background is shown and restores
-// the layout when stopBackground arrives. Keys that run Full Deck GIF still get
-// their own tiles afterwards, which keeps them animated if the host background
-// layer is unavailable.
-function sendBackgroundFrame(frameIdx, force) {
-  if (!screensaverActive || !frameSet || !ws || ws.closed) return false;
-  if (!saverNeedsBackground()) return false;
-  const frame = frameSet.frames[frameIdx];
-  if (!frame || !frame.panelImage) return false;
-  const now = Date.now();
-  if (!force && now - lastBackgroundAt < BACKGROUND_MIN_INTERVAL_MS) return false;
-  lastBackgroundAt = now;
-  for (const device of saverDeviceIds()) {
-    registerSaverDevice(device);
-    backgroundDevices.add(device);
-    ws.send(JSON.stringify({
-      event: 'setBackground',
-      device,
-      payload: { image: frame.panelImage, clearIcon: true },
-    }));
-  }
+function takeoverTimeoutMs() {
+  // Test hook: lets the self-test exercise a missing profile quickly.
+  const override = Number(process.env.GIFDECK_TEST_TAKEOVER_MS);
+  if (Number.isFinite(override) && override >= 50) return Math.floor(override);
+  return TAKEOVER_TIMEOUT_MS;
+}
+
+function clearTakeoverTimer() {
+  if (takeoverTimer) { clearTimeout(takeoverTimer); takeoverTimer = null; }
+}
+
+function clearTakeoverKick() {
+  if (takeoverKickTimer) { clearTimeout(takeoverKickTimer); takeoverKickTimer = null; }
+}
+
+function clearTakeoverState() {
+  clearTakeoverTimer();
+  clearTakeoverKick();
+  takeoverState = 'off';
+  takeoverDevices = new Set();
+  takeoverOldGone = false;
+  takeoverOldContexts = new Set();
+}
+
+function resetSaverPressState() {
+  saverPresses = 0;
+  lastSaverPressAt = 0;
+  lastSaverSignalAt = 0;
+  lastSaverSignalSource = '';
+  if (saverPressResetTimer) { clearTimeout(saverPressResetTimer); saverPressResetTimer = null; }
+}
+
+function sendProfileSwitch(device, profile) {
+  if (!ws || ws.closed || !device) return false;
+  ws.send(JSON.stringify({
+    event: 'switchToProfile',
+    context: PLUGIN_UUID,
+    device,
+    payload: { profile: profile || '' },
+  }));
   return true;
 }
 
-function stopBackgroundAll() {
-  if (ws && !ws.closed) {
-    for (const device of backgroundDevices) {
-      ws.send(JSON.stringify({ event: 'stopBackground', device, payload: { clearIcon: true } }));
-    }
+// When not all 15 keys run Full Deck GIF, ask the host to switch to the
+// bundled 15-key GIF Deck Screensaver profile. The host remembers the user's
+// profile, so no action is deleted. An empty profile name restores it.
+function requestDeckTakeover() {
+  clearTakeoverKick();
+  if (!screensaverActive || takeoverState !== 'off') return false;
+  if (!ws || ws.closed) return false;
+  if (hasFullOwnCoverage()) return false;
+  const devices = [];
+  for (const device of saverDeviceIds()) {
+    if (instanceContextForDevice(device)) devices.push(device);
   }
-  backgroundDevices.clear();
-  lastBackgroundAt = 0;
+  if (!devices.length) return false;
+  const before = new Set(instances.keys());
+  let sent = 0;
+  for (const device of devices) {
+    if (sendProfileSwitch(device, SCREENSAVER_PROFILE_NAME)) sent++;
+  }
+  if (!sent) return false;
+  takeoverState = 'pending';
+  takeoverDevices = new Set(devices);
+  takeoverOldGone = false;
+  takeoverOldContexts = before;
+  clearTakeoverTimer();
+  takeoverTimer = setTimeout(() => {
+    takeoverTimer = null;
+    if (!screensaverActive || takeoverState !== 'pending') return;
+    takeoverState = 'unavailable';
+    log(`Screensaver profile was not applied (${SCREENSAVER_PROFILE_NAME}); the saver covers GIF Deck keys only`);
+    broadcastStatus();
+  }, takeoverTimeoutMs());
+  log(`Screensaver profile switch requested (${SCREENSAVER_PROFILE_NAME}) for ${devices.join(', ')}`);
+  return true;
+}
+
+// Wait for a burst of willAppear events to settle before deciding whether a
+// profile switch is needed. A 15-key profile already on screen is not switched.
+function scheduleTakeoverCheck() {
+  if (!screensaverActive || takeoverState !== 'off') return;
+  clearTakeoverKick();
+  takeoverKickTimer = setTimeout(() => {
+    takeoverKickTimer = null;
+    if (!screensaverActive || takeoverState !== 'off') return;
+    requestDeckTakeover();
+  }, TAKEOVER_KICK_MS);
+}
+
+function markDeckTakeoverActive(reason) {
+  if (!screensaverActive || (takeoverState !== 'pending' && takeoverState !== 'unavailable')) return;
+  clearTakeoverTimer();
+  takeoverState = 'active';
+  takeoverOldGone = false;
+  // Keep takeoverOldContexts: endSaverDisplay() uses them to confirm the restore.
+  for (const device of takeoverDevices) registeredDevices.delete(device);
+  log(`Screensaver profile is active (${reason || 'host switched'})`);
+  registerSaverDevicesForActive();
+  broadcastStatus();
+}
+
+function clearRestoreRetry() {
+  if (restoreRetryTimer) { clearTimeout(restoreRetryTimer); restoreRetryTimer = null; }
+}
+
+function clearRestoreState() {
+  clearRestoreRetry();
+  restorePending = false;
+  restoreDevices = new Set();
+  restoreExpectedContexts = new Set();
+  restoreAttempts = 0;
+}
+
+function confirmRestore(reason) {
+  if (!restorePending) return;
+  log(`Screensaver profile restored (${reason || 'user keys returned'})`);
+  clearRestoreState();
+}
+
+// Ask the host to restore the user profile. Resend a few times until the
+// user's keys return, in case the first restore message is lost or ignored.
+function sendRestoreAttempt() {
+  if (!restorePending) return;
+  restoreAttempts += 1;
+  for (const device of restoreDevices) sendProfileSwitch(device, '');
+  log(`Screensaver profile restore requested for ${[...restoreDevices].join(', ')} (attempt ${restoreAttempts}/${RESTORE_MAX_ATTEMPTS})`);
+  clearRestoreRetry();
+  restoreRetryTimer = setTimeout(() => {
+    restoreRetryTimer = null;
+    if (!restorePending) return;
+    if (restoreAttempts < RESTORE_MAX_ATTEMPTS) {
+      sendRestoreAttempt();
+      return;
+    }
+    restoreRetryTimer = setTimeout(() => {
+      restoreRetryTimer = null;
+      if (!restorePending) return;
+      log('Screensaver profile restore was not confirmed; clear the pending restore');
+      clearRestoreState();
+    }, RESTORE_RETRY_MS);
+  }, RESTORE_RETRY_MS);
+}
+
+function beginRestore() {
+  if (takeoverState !== 'pending' && takeoverState !== 'active') return false;
+  if (!takeoverDevices.size) return false;
+  clearRestoreRetry();
+  restorePending = true;
+  restoreDevices = new Set(takeoverDevices);
+  restoreExpectedContexts = new Set(takeoverOldContexts);
+  restoreAttempts = 0;
+  sendRestoreAttempt();
+  return true;
 }
 
 function endSaverDisplay() {
+  const wasActive = screensaverActive;
   screensaverActive = false;
-  saverPresses = 0;
-  saverPressLockedUntil = 0;
-  stopBackgroundAll();
+  resetSaverPressState();
+  if (wasActive) {
+    beginRestore();
+    registeredDevices.clear();
+  }
+  clearTakeoverState();
 }
 
 function firstAvailableSaverIndex(start) {
@@ -1040,7 +1206,7 @@ async function rebuild(reason) {
         },
         isCancelled: () => handle.cancelled || seq !== buildSeq,
       },
-      { panelImage: showingSaver && saverNeedsBackground() }
+      {}
     );
     if (seq !== buildSeq || handle.cancelled) {
       return { ok: false, cancelled: true, message: 'Cancelled' };
@@ -1068,13 +1234,14 @@ async function rebuild(reason) {
       deferTimers = true;
       scheduleGeometryRebuild(0);
     } else if (!runtimePaused) {
-      startPlayback(true, { force: showingSaver });
+      startPlayback(true);
     } else {
       paintAll(currentFrameIndex);
     }
     if (showingSaver) {
       stopIdleTimer();
       registerSaverDevicesForActive();
+      scheduleTakeoverCheck();
       if (!deferTimers) scheduleSaverTick();
     } else {
       refreshIdleTimer('rebuild');
@@ -1177,8 +1344,8 @@ function applyStoredState(next, reason) {
     screensaverActive = true;
     saverIndex = idx;
     if (!wasActive) {
-      saverPresses = 0;
-      saverPressLockedUntil = 0;
+      resetSaverPressState();
+      clearTakeoverState();
     }
   } else {
     endSaverDisplay();
@@ -1447,12 +1614,10 @@ async function finishPlaylistUpload(job, buffer) {
   }
   const item = { id, name: job.name, ...meta };
   // Render the file once before saving it. Rejected files never touch the disk,
-  // and no saved playlist file exists outside the state keep-set. Use the
-  // full-panel image option here so the cache check matches partial-coverage
-  // playback; a file that passes this check can never fail and be removed later.
+  // and no saved playlist file exists outside the state keep-set.
   try {
     const cfg = computeDeckConfig();
-    await buildMediaFrames(buffer, state.options, { cols: cfg.cols, rows: cfg.rows, tileSize: cfg.tileSize }, {}, { panelImage: true });
+    await buildMediaFrames(buffer, state.options, { cols: cfg.cols, rows: cfg.rows, tileSize: cfg.tileSize }, {});
   } catch (err) {
     return fail(humanizeError(err));
   }
@@ -1549,14 +1714,23 @@ function startScreensaver(source) {
   screensaverActive = true;
   runtimePaused = false;
   saverIndex = first;
-  // A deck key that starts the screen saver is the first of the two presses
-  // that stop it. Panel and idle starts need two later presses.
-  saverPresses = source === 'deck' ? 1 : 0;
-  saverPressLockedUntil = source === 'deck' ? Date.now() + START_PRESS_LOCK_MS : 0;
-  lastBackgroundAt = 0;
+  resetSaverPressState();
+  clearTakeoverState();
+  // A deck key that starts the screen saver is the first click of a
+  // double-click. Panel and idle starts need two later clicks.
+  if (source === 'deck') {
+    const now = Date.now();
+    saverPresses = 1;
+    lastSaverPressAt = now;
+    lastSaverSignalAt = now;
+    lastSaverSignalSource = 'keyUp';
+    scheduleSaverPressReset();
+  }
   stopIdleTimer();
+  clearRestoreState();
   registerSaverDevicesForActive();
   log(`Screensaver started (${source || 'panel'})`);
+  scheduleTakeoverCheck();
   void rebuild('screensaver-start');
   return { ok: true };
 }
@@ -1790,22 +1964,41 @@ function tileSizeFromPayload(payload) {
   return Math.max(LIMITS.minTile, Math.min(LIMITS.maxTile, size));
 }
 
+function scheduleSaverPressReset() {
+  if (saverPressResetTimer) { clearTimeout(saverPressResetTimer); saverPressResetTimer = null; }
+  if (!screensaverActive || saverPresses <= 0) return;
+  const wait = Math.max(0, lastSaverPressAt + DOUBLE_PRESS_MS - Date.now());
+  saverPressResetTimer = setTimeout(() => {
+    saverPressResetTimer = null;
+    if (!screensaverActive) return;
+    if (Date.now() < lastSaverPressAt + DOUBLE_PRESS_MS) { scheduleSaverPressReset(); return; }
+    saverPresses = 0;
+    broadcastStatus();
+  }, wait + 10);
+}
+
 function handleSaverPress(source) {
   if (!screensaverActive) return false;
   const now = Date.now();
-  if (now < saverPressLockedUntil) return false;
-  saverPressLockedUntil = now + PRESS_DEDUPE_MS;
+  // One physical press can send stopBackground, keyUpCord and keyUp. Merge
+  // different signals that arrive together. A real double-click sends the
+  // same kind of signal twice, so those two clicks are counted separately.
+  if (lastSaverSignalAt && now - lastSaverSignalAt < SIGNAL_DEDUPE_MS && source !== lastSaverSignalSource) {
+    lastSaverSignalAt = now;
+    return false;
+  }
+  lastSaverSignalAt = now;
+  lastSaverSignalSource = source;
+  if (saverPresses > 0 && now - lastSaverPressAt > DOUBLE_PRESS_MS) saverPresses = 0;
   saverPresses += 1;
+  lastSaverPressAt = now;
   if (saverPresses >= SAVER_PRESSES_TO_STOP) {
     log(`Screensaver stop press (${source})`);
     stopScreensaverInternal('screensaver-wake');
     return true;
   }
+  scheduleSaverPressReset();
   log(`Screensaver press ${saverPresses}/${SAVER_PRESSES_TO_STOP} (${source})`);
-  // One physical press can send stopBackground, keyUpCord and keyUp. The
-  // dedupe window counts it once. The host may hide the background on the
-  // first press, so show the current screen again until the second press.
-  if (frameSet && phase === 'ready') paintAll(currentFrameIndex, { force: true });
   broadcastStatus();
   return true;
 }
@@ -1838,23 +2031,10 @@ function syncDeck(newInstance) {
     if (newInstance) paintOrSplash(newInstance);
     return;
   }
-  if (screensaverActive) {
-    if (saverNeedsBackground()) {
-      const currentFrame = frameSet.frames[currentFrameIndex];
-      if (!currentFrame || !currentFrame.panelImage) {
-        // Coverage became partial after this item was built (or a cache without
-        // panel images is still loaded). Rebuild the item with panel images.
-        void rebuild('screensaver-background');
-        return;
-      }
-      paintAll(currentFrameIndex, { force: !!newInstance });
-    } else {
-      stopBackgroundAll();
-      if (newInstance) paintOrSplash(newInstance);
-    }
-  } else if (newInstance) {
+  if (newInstance) {
     paintOrSplash(newInstance);
   }
+  if (screensaverActive) registerSaverDevicesForActive();
   if (hasPlayableInstances()) {
     if (!runtimePaused && !playTimer && frameSet.frames.length > 1) startPlayback(false);
     else if (runtimePaused) paintAll(currentFrameIndex);
@@ -1888,16 +2068,27 @@ function onWillAppear(msg) {
     isKeypad: true,
   };
   instances.set(inst.context, inst);
+  if (restorePending && restoreExpectedContexts.has(inst.context)) confirmRestore('user keys returned');
   if (geometryTimer) { clearTimeout(geometryTimer); geometryTimer = null; }
-  if (screensaverActive && saverNeedsBackground()) registerSaverDevice(inst.device);
   syncDeck(inst);
+  if (screensaverActive) {
+    registerSaverDevice(inst.device);
+    const newDuringPending = takeoverState === 'pending' && !takeoverOldContexts.has(inst.context);
+    const lateSwitch = takeoverState === 'unavailable' && takeoverOldGone && !takeoverOldContexts.has(inst.context);
+    if (newDuringPending || lateSwitch) markDeckTakeoverActive('host switched');
+    else scheduleTakeoverCheck();
+  }
   resetIdle('key-appear');
   broadcastStatus();
 }
 
 function onWillDisappear(msg) {
   if (!msg.context) return;
-  if (!instances.delete(String(msg.context))) return;
+  const context = String(msg.context);
+  if (!instances.delete(context)) return;
+  if ((takeoverState === 'pending' || takeoverState === 'unavailable') && takeoverOldContexts.has(context)) {
+    takeoverOldGone = true;
+  }
   syncDeck(null);
   resetIdle('key-remove');
   broadcastStatus();
@@ -1963,10 +2154,7 @@ function onMessage(raw) {
       registerDevice(msg.device, msg.deviceInfo);
       break;
     case 'deviceDidDisconnect':
-      if (msg.device) {
-        registeredDevices.delete(String(msg.device));
-        backgroundDevices.delete(String(msg.device));
-      }
+      if (msg.device) registeredDevices.delete(String(msg.device));
       break;
     case 'propertyInspectorDidAppear':
       onPropertyInspectorDidAppear(msg);
@@ -2003,12 +2191,35 @@ function shutdown() {
   stopTimer();
   stopSaverTimer();
   stopIdleTimer();
-  stopBackgroundAll();
+  resetSaverPressState();
+  // Restore the user's profile if a takeover is still active or its restore
+  // was not confirmed yet. Flush the socket before exit so the frame is sent.
+  const restoreIds = new Set();
+  if (screensaverActive && (takeoverState === 'pending' || takeoverState === 'active')) {
+    for (const device of takeoverDevices) restoreIds.add(device);
+  }
+  if (restorePending) {
+    for (const device of restoreDevices) restoreIds.add(device);
+  }
+  let restoreSent = false;
+  for (const device of restoreIds) {
+    if (sendProfileSwitch(device, '')) restoreSent = true;
+  }
+  if (restoreSent) log(`Screensaver profile restore requested on shutdown for ${[...restoreIds].join(', ')}`);
+  clearTakeoverState();
+  clearRestoreState();
   if (geometryTimer) clearTimeout(geometryTimer);
   if (buildHandle) buildHandle.cancelled = true;
-  try { if (ws) ws.close(); } catch (_) { /* ignore */ }
-  // Let pending socket writes flush briefly, then exit.
-  setTimeout(() => process.exit(0), 30);
+  const exitNow = () => setTimeout(() => process.exit(0), 0);
+  if (ws) {
+    if (restoreSent) ws.closeAfterFlush(250, exitNow);
+    else {
+      try { ws.close(); } catch (_) { /* ignore */ }
+      exitNow();
+    }
+  } else {
+    exitNow();
+  }
 }
 
 process.on('uncaughtException', (err) => log('Uncaught exception:', err));
