@@ -3,9 +3,10 @@
 /*
  * GIF Deck - Stream Controller / Stream Dock plugin backend.
  *
- * Runs on the Node.js 20 runtime built into Stream Controller. The only
- * bundled dependency is the MIT-licensed omggif decoder; WebSocket, PNG
- * encoding and file storage use Node's standard library.
+ * Runs on the Node.js 20 runtime built into Stream Controller. Bundled
+ * dependencies: omggif (GIF decoding, MIT), pngjs (PNG images, MIT) and
+ * jpeg-js (JPEG images, BSD-3-Clause). WebSocket, PNG encoding and file
+ * storage use Node's standard library.
  */
 
 const fs = require('fs');
@@ -15,19 +16,27 @@ const crypto = require('crypto');
 const { WSClient } = require('./ws-client');
 const {
   LIMITS,
+  GifError,
   normalizeOptions,
+  normalizeDelay,
   inspectGif,
   formatBytes,
   buildFrames,
 } = require('./gif-engine');
+const { detectMediaFormat, inspectImage, buildStillFrames } = require('./image-engine');
 
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
+const STATE_VERSION = 2;
 const TILE_UUID = 'com.freebuff.streamdock.gifdeck.tile';
 const FALLBACK_PLUGIN_UUID = 'com.freebuff.streamdock.gifdeck';
 const DEMO_NAME = 'Demo animation';
 const MAX_SPEEDS = LIMITS.speeds;
 const UPLOAD_CHUNK_LIMIT = 128 * 1024; // raw bytes per chunk (the PI sends 48 KB)
 const STALE_UPLOAD_MS = 120000;
+const MAX_SAVER_ITEMS = 200;
+const SAVER_INTERVALS_SEC = Object.freeze([30, 60, 120, 300]);
+const DEFAULT_SAVER_INTERVAL_SEC = 60;
+const MEDIA_EXT = Object.freeze({ gif: 'gif', png: 'png', jpeg: 'jpg' });
 
 const PLUGIN_ROOT = process.env.GIFDECK_PLUGIN_ROOT
   ? path.resolve(process.env.GIFDECK_PLUGIN_ROOT)
@@ -96,16 +105,17 @@ function defaultDataDir() {
 
 const DATA_DIR = process.env.GIFDECK_DATA_DIR ? path.resolve(process.env.GIFDECK_DATA_DIR) : defaultDataDir();
 const GIFS_DIR = path.join(DATA_DIR, 'gifs');
+const MEDIA_DIR = path.join(DATA_DIR, 'media');
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
 
-function cleanName(name) {
+function cleanName(name, fallback) {
   let s = String(name === undefined || name === null ? '' : name)
     .replace(/[\u0000-\u001f\u007f]/g, ' ')
     .replace(/[\\/]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   if (s.length > 90) s = s.slice(0, 87) + '...';
-  return s || 'My GIF';
+  return s || fallback || 'My GIF';
 }
 
 function toNonNegativeInt(value, fallback) {
@@ -125,12 +135,54 @@ function atomicWrite(file, data) {
 
 function freshState() {
   return {
-    version: 1,
+    version: STATE_VERSION,
     gifId: '',
     gifName: DEMO_NAME,
     gifSize: 0,
     options: { fit: 'fill', gaps: true, speed: 1 },
+    saver: { running: false, intervalSec: DEFAULT_SAVER_INTERVAL_SEC, items: [] },
   };
+}
+
+function normalizeMediaItem(input) {
+  if (!input || typeof input !== 'object') return null;
+  const id = typeof input.id === 'string' && /^[a-f0-9]{8,64}$/.test(input.id) ? input.id : '';
+  const format = ['gif', 'png', 'jpeg'].includes(input.format) ? input.format : '';
+  if (!id || !format) return null;
+  const kind = format === 'gif' ? 'gif' : 'image';
+  const intIn = (value, min, max, fallback) => {
+    const n = Math.floor(Number(value));
+    return Number.isFinite(n) && n >= min && n <= max ? n : fallback;
+  };
+  return {
+    id,
+    name: cleanName(input.name, kind === 'gif' ? 'Animation' : 'Image'),
+    kind,
+    format,
+    size: intIn(input.size, 0, LIMITS.maxSourceBytes, 0),
+    width: intIn(input.width, 1, LIMITS.maxDimension, 1),
+    height: intIn(input.height, 1, LIMITS.maxDimension, 1),
+    frames: kind === 'gif' ? intIn(input.frames, 1, LIMITS.maxFrames, 1) : 1,
+    durationMs: kind === 'gif' ? intIn(input.durationMs, 0, 3600000, 0) : 0,
+  };
+}
+
+function normalizeSaver(input) {
+  const src = input && typeof input === 'object' ? input : {};
+  const interval = Number(src.intervalSec);
+  const intervalSec = SAVER_INTERVALS_SEC.includes(interval) ? interval : DEFAULT_SAVER_INTERVAL_SEC;
+  const items = [];
+  const seen = new Set();
+  if (Array.isArray(src.items)) {
+    for (const raw of src.items) {
+      const item = normalizeMediaItem(raw);
+      if (!item || seen.has(item.id)) continue;
+      seen.add(item.id);
+      items.push(item);
+      if (items.length >= MAX_SAVER_ITEMS) break;
+    }
+  }
+  return { running: !!src.running && items.length > 0, intervalSec, items };
 }
 
 function normalizeStored(input) {
@@ -141,6 +193,7 @@ function normalizeStored(input) {
   out.gifName = id ? cleanName(input.gifName) : DEMO_NAME;
   out.gifSize = id ? Math.max(0, Math.min(LIMITS.maxSourceBytes, Math.floor(Number(input.gifSize) || 0))) : 0;
   out.options = normalizeOptions(input.options);
+  out.saver = normalizeSaver(input.saver);
   return out;
 }
 
@@ -160,7 +213,9 @@ function saveDiskState(snapshot) {
 function loadDiskState() {
   try {
     const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
-    if (parsed && parsed.version === 1) return normalizeStored(parsed);
+    if (parsed && (parsed.version === 1 || parsed.version === STATE_VERSION)) {
+      return { state: normalizeStored(parsed), migrated: parsed.version !== STATE_VERSION };
+    }
   } catch (_) { /* no state yet */ }
   return null;
 }
@@ -170,10 +225,12 @@ function loadDiskState() {
 // ---------------------------------------------------------------------------
 let state = freshState();
 let diskStateExisted = false;
+let diskUpgraded = false;
 const loadedDiskState = loadDiskState();
 if (loadedDiskState) {
-  state = loadedDiskState;
+  state = loadedDiskState.state;
   diskStateExisted = true;
+  diskUpgraded = loadedDiskState.migrated;
 }
 
 let ws = null;
@@ -193,6 +250,10 @@ let currentFrameIndex = 0;
 let runtimePaused = false;
 let playTimer = null;
 let frameDueAt = 0;
+let screensaverActive = false;
+let saverIndex = 0;
+let saverTimer = null;
+let saverDueAt = 0;
 
 let buildSeq = 0;
 let buildHandle = null;
@@ -301,6 +362,8 @@ function buildStatus() {
   const gif = frameSet ? {
     name: activeMeta.name || DEMO_NAME,
     demo: !!activeMeta.demo,
+    kind: activeMeta.kind || 'gif',
+    format: activeMeta.format || frameSet.format || 'gif',
     width: frameSet.width,
     height: frameSet.height,
     frames: frameSet.frames.length,
@@ -311,6 +374,9 @@ function buildStatus() {
     gaps: frameSet.options.gaps,
     speed: frameSet.options.speed,
   } : null;
+  const saver = state.saver;
+  const saverOn = screensaverActive && saver.items.length > 0;
+  const currentSaver = saverOn && saver.items[saverIndex] ? saver.items[saverIndex] : null;
   return {
     type: 'status',
     version: VERSION,
@@ -319,11 +385,38 @@ function buildStatus() {
     error: lastError || '',
     progress: Math.max(0, Math.min(1, buildProgress)),
     paused: runtimePaused,
-    canPause: !!(frameSet && frameSet.frames.length > 1 && phase === 'ready'),
+    canPause: !!(frameSet && frameSet.frames.length > 1 && phase === 'ready' && !screensaverActive),
     uploadBusy,
-    upload: upload ? { name: upload.name, received: upload.received, size: upload.size } : null,
+    upload: upload ? {
+      name: upload.name,
+      received: upload.received,
+      size: upload.size,
+      target: upload.target,
+    } : null,
     options: { fit: state.options.fit, gaps: state.options.gaps, speed: state.options.speed },
     gif,
+    main: { name: state.gifName || DEMO_NAME, demo: !state.gifId },
+    screensaver: {
+      active: saverOn,
+      running: !!saver.running,
+      intervalSec: saver.intervalSec,
+      items: saver.items.map((it) => ({
+        id: it.id,
+        name: it.name,
+        kind: it.kind,
+        format: it.format,
+        width: it.width,
+        height: it.height,
+        frames: it.frames,
+        durationMs: it.durationMs,
+        size: it.size,
+      })),
+      index: saverOn ? saverIndex : -1,
+      currentId: currentSaver ? currentSaver.id : '',
+      nextChangeMs: saverOn && saverDueAt ? Math.max(0, saverDueAt - Date.now()) : 0,
+      maxItems: MAX_SAVER_ITEMS,
+      intervals: [...SAVER_INTERVALS_SEC],
+    },
     coverage: {
       used: coverage.used,
       total: coverage.total,
@@ -481,6 +574,7 @@ function retimeFrames(speed) {
 }
 
 function togglePause() {
+  if (screensaverActive) return;
   if (!frameSet || phase !== 'ready' || frameSet.frames.length <= 1) return;
   runtimePaused = !runtimePaused;
   if (runtimePaused) {
@@ -503,30 +597,198 @@ function humanizeError(err) {
   if (err && /demo\.gif/.test(String(err.message))) {
     return 'The bundled demo GIF is missing. Reinstall the plugin.';
   }
-  return 'Could not prepare this GIF. Try a smaller or simpler GIF.';
+  return 'Could not prepare this GIF or image. Try a smaller or simpler file.';
 }
 
-function resolveSource() {
+function resolveMainSource() {
   if (state.gifId) {
     const file = path.join(GIFS_DIR, `${state.gifId}.gif`);
     if (fs.existsSync(file)) {
       return {
         buffer: fs.readFileSync(file),
-        meta: { demo: false, name: state.gifName || 'My GIF', gifId: state.gifId },
+        meta: { demo: false, name: state.gifName || 'My GIF', kind: 'gif', format: 'gif', gifId: state.gifId },
         note: '',
       };
     }
     return {
       buffer: fs.readFileSync(DEMO_FILE),
-      meta: { demo: true, name: DEMO_NAME, gifId: '' },
+      meta: { demo: true, name: DEMO_NAME, kind: 'gif', format: 'gif', gifId: '' },
       note: 'Your saved GIF file was missing, so the demo is showing. Choose a GIF again.',
     };
   }
   return {
     buffer: fs.readFileSync(DEMO_FILE),
-    meta: { demo: true, name: DEMO_NAME, gifId: '' },
+    meta: { demo: true, name: DEMO_NAME, kind: 'gif', format: 'gif', gifId: '' },
     note: '',
   };
+}
+
+// ---------------------------------------------------------------------------
+// Screensaver playlist
+// ---------------------------------------------------------------------------
+function saverFile(item) {
+  return path.join(MEDIA_DIR, `${item.id}.${MEDIA_EXT[item.format] || 'bin'}`);
+}
+
+function hasPlayableSaverItems() {
+  return state.saver.items.some((item) => fs.existsSync(saverFile(item)));
+}
+
+function firstAvailableSaverIndex(start) {
+  const items = state.saver.items;
+  if (!items.length) return -1;
+  const from = ((Math.floor(Number(start) || 0) % items.length) + items.length) % items.length;
+  for (let step = 0; step < items.length; step++) {
+    const idx = (from + step) % items.length;
+    if (fs.existsSync(saverFile(items[idx]))) return idx;
+  }
+  return -1;
+}
+
+function pruneMedia() {
+  try {
+    if (!fs.existsSync(MEDIA_DIR)) return;
+    const keep = new Set(state.saver.items.map((item) => `${item.id}.${MEDIA_EXT[item.format] || 'bin'}`));
+    for (const entry of fs.readdirSync(MEDIA_DIR)) {
+      if (keep.has(entry)) continue;
+      if (!/\.(gif|png|jpg)(\.tmp[^/]*)?$/i.test(entry)) continue;
+      try { fs.unlinkSync(path.join(MEDIA_DIR, entry)); } catch (_) { /* ignore */ }
+    }
+  } catch (_) { /* ignore */ }
+}
+
+function pickSaverSource(startIndex) {
+  const items = state.saver.items;
+  if (!items.length) return null;
+  const from = ((Math.floor(Number(startIndex) || 0) % items.length) + items.length) % items.length;
+  for (let step = 0; step < items.length; step++) {
+    const idx = (from + step) % items.length;
+    const item = items[idx];
+    let buffer;
+    try {
+      if (!fs.existsSync(saverFile(item))) continue;
+      buffer = fs.readFileSync(saverFile(item));
+    } catch (_) { continue; }
+    const fmt = detectMediaFormat(buffer);
+    if (!fmt) continue;
+    return {
+      buffer,
+      meta: {
+        demo: false,
+        saver: true,
+        name: item.name,
+        kind: fmt === 'gif' ? 'gif' : 'image',
+        format: fmt,
+        gifId: item.id,
+        mediaId: item.id,
+      },
+      itemIndex: idx,
+      note: '',
+    };
+  }
+  return null;
+}
+
+/** Validate a playlist upload and return the metadata stored in state. */
+function inspectPlaylistMedia(buffer) {
+  const format = detectMediaFormat(buffer);
+  if (!format) throw new GifError('not_media', 'This file is not a GIF, PNG, or JPEG image.');
+  if (format === 'gif') {
+    const info = inspectGif(buffer);
+    let durationMs = 0;
+    try {
+      for (let i = 0; i < info.frameCount; i++) durationMs += normalizeDelay(info.reader.frameInfo(i).delay);
+    } catch (_) {
+      throw new GifError('corrupt', 'This GIF is damaged or uses a format the plugin cannot read.');
+    }
+    return {
+      kind: 'gif', format: 'gif', width: info.width, height: info.height,
+      frames: info.frameCount, durationMs: Math.round(durationMs), size: buffer.length,
+    };
+  }
+  const image = inspectImage(buffer);
+  return {
+    kind: 'image', format: image.format, width: image.width, height: image.height,
+    frames: 1, durationMs: 0, size: buffer.length,
+  };
+}
+
+async function buildMediaFrames(buffer, options, layout, hooks) {
+  const format = detectMediaFormat(buffer);
+  if (format === 'gif') return buildFrames(buffer, options, layout, hooks);
+  if (format === 'png' || format === 'jpeg') {
+    const image = inspectImage(buffer);
+    const result = buildStillFrames(image, options, layout);
+    result.sourceBytes = buffer.length;
+    if (hooks && hooks.onProgress) hooks.onProgress(1);
+    return result;
+  }
+  throw new GifError('not_media', 'This file is not a GIF, PNG, or JPEG image.');
+}
+
+function saverIntervalMs() {
+  // Test hook: lets the self-test exercise the minute loop quickly.
+  const override = Number(process.env.GIFDECK_TEST_SAVER_MS);
+  if (Number.isFinite(override) && override >= 200) return Math.floor(override);
+  return state.saver.intervalSec * 1000;
+}
+
+function stopSaverTimer() {
+  if (saverTimer) {
+    clearTimeout(saverTimer);
+    saverTimer = null;
+  }
+}
+
+function scheduleSaverTick() {
+  stopSaverTimer();
+  if (!screensaverActive || phase !== 'ready' || !hasPlayableInstances()) return;
+  if (!state.saver.items.length) return;
+  const wait = Math.max(4, saverDueAt - Date.now());
+  saverTimer = setTimeout(saverTick, wait);
+}
+
+function saverTick() {
+  saverTimer = null;
+  if (!screensaverActive || phase !== 'ready') return;
+  if (!hasPlayableInstances()) return; // syncDeck schedules again when keys return
+  if (upload || uploadBusy) {
+    // Let an upload (including a playlist preflight build) finish first so two
+    // tilesets are not built at the same time.
+    saverDueAt = Date.now() + 250;
+    scheduleSaverTick();
+    return;
+  }
+  if (Date.now() + 1 >= saverDueAt) {
+    advanceSaver();
+    return;
+  }
+  scheduleSaverTick();
+}
+
+function advanceSaver() {
+  if (!screensaverActive) return;
+  stopSaverTimer();
+  const count = state.saver.items.length;
+  if (!count) {
+    stopScreensaverInternal('screensaver-empty');
+    return;
+  }
+  saverIndex = (saverIndex + 1) % count;
+  void rebuild('screensaver-next');
+}
+
+function stopScreensaverInternal(reason) {
+  const wasActive = screensaverActive;
+  screensaverActive = false;
+  stopSaverTimer();
+  runtimePaused = false;
+  if (state.saver.running) {
+    state = normalizeStored({ ...state, saver: { ...state.saver, running: false } });
+    persistState();
+  }
+  if (wasActive) void rebuild(reason || 'screensaver-stop');
+  else broadcastStatus();
 }
 
 function scheduleGeometryRebuild(delay) {
@@ -544,6 +806,13 @@ function scheduleGeometryRebuild(delay) {
   }, wait);
 }
 
+function scheduleRebuildRetry(seq, reason) {
+  setTimeout(() => {
+    if (seq !== buildSeq || shuttingDown || !connected) return;
+    void rebuild(reason);
+  }, 30);
+}
+
 async function rebuild(reason) {
   if (!connected) return { ok: false, message: 'Not connected to Stream Controller.' };
   if (buildHandle) buildHandle.cancelled = true;
@@ -552,18 +821,34 @@ async function rebuild(reason) {
   buildHandle = handle;
 
   stopTimer();
+  stopSaverTimer();
   if (geometryTimer) { clearTimeout(geometryTimer); geometryTimer = null; }
   phase = 'loading';
   lastError = '';
   buildProgress = 0;
   lastProgressBroadcast = 0;
-  statusNote = reason === 'upload' ? 'Preparing frames…' : 'Loading GIF…';
+  statusNote = reason === 'upload' ? 'Preparing frames…' : 'Loading…';
   broadcastStatus();
 
+  let source = null;
+  let showingSaver = false;
+  let fallbackNote = '';
   try {
-    const source = resolveSource();
+    if (screensaverActive) {
+      source = pickSaverSource(saverIndex);
+      if (source) {
+        saverIndex = source.itemIndex;
+        showingSaver = true;
+      } else {
+        // None of the playlist files can be read: stop the screensaver and show the main GIF.
+        screensaverActive = false;
+        if (state.saver.running) { state.saver.running = false; persistState(); }
+        fallbackNote = 'The screensaver playlist files were missing, so the main GIF is showing.';
+      }
+    }
+    if (!source) source = resolveMainSource();
     const cfg = computeDeckConfig();
-    const result = await buildFrames(
+    const result = await buildMediaFrames(
       source.buffer,
       state.options,
       { cols: cfg.cols, rows: cfg.rows, tileSize: cfg.tileSize },
@@ -590,35 +875,84 @@ async function rebuild(reason) {
     phase = 'ready';
     buildProgress = 1;
     lastError = '';
-    statusNote = source.note || '';
+    statusNote = showingSaver ? '' : (source.note || fallbackNote || '');
+    if (showingSaver) saverDueAt = Date.now() + saverIntervalMs();
     if (frameSet.options.speed !== state.options.speed) retimeFrames(state.options.speed);
     if (buildHandle === handle) buildHandle = null;
 
     const cfgNow = computeDeckConfig();
+    let deferTimers = false;
     if (!panelMatchesConfig(result.panel, cfgNow)) {
       geometryRebuildPending = true;
       for (const inst of instances.values()) sendSplash(inst);
     }
     if (geometryRebuildPending) {
       geometryRebuildPending = false;
+      deferTimers = true;
       scheduleGeometryRebuild(0);
     } else if (!runtimePaused) {
       startPlayback(true);
     } else {
       paintAll(currentFrameIndex);
     }
+    if (showingSaver && !deferTimers) scheduleSaverTick();
     broadcastStatus();
-    log(`Ready: ${activeMeta.name} (${result.width}x${result.height}, ${result.frames.length} frames, ` +
+    const label = showingSaver
+      ? `Screensaver ${saverIndex + 1}/${state.saver.items.length}: ${activeMeta.name}`
+      : activeMeta.name;
+    log(`Ready: ${label} (${result.kind === 'image' ? 'image' : 'GIF'} ${result.width}x${result.height}, ` +
+      `${result.frames.length} ${result.frames.length === 1 ? 'frame' : 'frames'}, ` +
       `${result.panel.cols}x${result.panel.rows} keys at ${result.panel.tileSize}px, ` +
-      `${Math.round(result.durationMs)} ms loop, ${formatBytes(result.cacheBytes)} cached)`);
+      `${result.kind === 'image' ? 'still' : `${Math.round(result.durationMs)} ms loop`}, ` +
+      `${formatBytes(result.cacheBytes)} cached)`);
     return { ok: true };
   } catch (err) {
     if (seq !== buildSeq || (err && err.cancelled)) {
       return { ok: false, cancelled: true, message: 'Cancelled' };
     }
     lastError = humanizeError(err);
-    log('Could not prepare GIF:', err && err.stack ? err.stack : err);
+    log('Could not prepare media:', err && err.stack ? err.stack : err);
     if (buildHandle === handle) buildHandle = null;
+
+    if (showingSaver) {
+      // A playlist file failed to render. Remove it and move on so one bad file cannot block the loop.
+      const badId = source && source.meta ? source.meta.mediaId : '';
+      log('Screensaver item failed:', badId, err && err.message ? err.message : err);
+      if (badId) {
+        const remaining = state.saver.items.filter((item) => item.id !== badId);
+        const canContinue = remaining.some((item) => fs.existsSync(saverFile(item)));
+        state = normalizeStored({
+          ...state,
+          saver: { ...state.saver, items: remaining, running: canContinue ? state.saver.running : false },
+        });
+        saveDiskState(state);
+        if (ws && !ws.closed) {
+          ws.send(JSON.stringify({ event: 'setGlobalSettings', context: PLUGIN_UUID, payload: state }));
+        }
+        pruneMedia();
+        if (canContinue) {
+          saverIndex = saverIndex % state.saver.items.length;
+          statusNote = 'A playlist file could not be read and was removed. Loading the next item…';
+          broadcastStatus();
+          scheduleRebuildRetry(seq, 'screensaver-next');
+          return { ok: false, message: lastError };
+        }
+      }
+      screensaverActive = false;
+      stopSaverTimer();
+      if (state.saver.running) {
+        state = normalizeStored({ ...state, saver: { ...state.saver, running: false } });
+        saveDiskState(state);
+        if (ws && !ws.closed) {
+          ws.send(JSON.stringify({ event: 'setGlobalSettings', context: PLUGIN_UUID, payload: state }));
+        }
+      }
+      statusNote = 'The screensaver stopped because its files could not be read.';
+      broadcastStatus();
+      scheduleRebuildRetry(seq, 'screensaver-stop');
+      return { ok: false, message: lastError };
+    }
+
     if (frameSet) {
       phase = 'ready';
       statusNote = '';
@@ -647,34 +981,58 @@ function persistState() {
   }
 }
 
+function applyStoredState(next, reason) {
+  state = next;
+  runtimePaused = false;
+  saveDiskState(state);
+  const canRun = state.saver.running && hasPlayableSaverItems();
+  if (canRun) {
+    let idx = screensaverActive ? saverIndex : 0;
+    if (idx < 0 || idx >= state.saver.items.length) idx = 0;
+    screensaverActive = true;
+    saverIndex = idx;
+  } else {
+    screensaverActive = false;
+    stopSaverTimer();
+    if (state.saver.running) {
+      state = normalizeStored({ ...state, saver: { ...state.saver, running: false } });
+      saveDiskState(state);
+      if (ws && !ws.closed) {
+        ws.send(JSON.stringify({ event: 'setGlobalSettings', context: PLUGIN_UUID, payload: state }));
+      }
+    }
+  }
+  pruneMedia();
+  void rebuild(reason);
+}
+
 function onGlobalSettings(rawSettings) {
   const incoming = rawSettings && typeof rawSettings === 'object' ? rawSettings : null;
-  const hasValid = !!(incoming && incoming.version === 1);
+  const hasValid = !!(incoming && (incoming.version === 1 || incoming.version === STATE_VERSION));
   if (!globalSettingsLoaded) {
     globalSettingsLoaded = true;
     if (hasValid) {
       const next = normalizeStored(incoming);
       if (!stateEquals(next, state)) {
-        state = next;
-        runtimePaused = false;
-        saveDiskState(state);
-        void rebuild('settings');
+        applyStoredState(next, 'settings');
+      } else {
+        pruneMedia();
+        // Upgrade version 1 app settings to the current state version.
+        if (incoming.version !== STATE_VERSION) persistState();
       }
     } else if (diskStateExisted) {
-      // Restore the plugin's saved GIF into app-managed global settings.
+      // Restore the plugin's saved state into app-managed global settings.
+      pruneMedia();
       persistState();
+    } else {
+      pruneMedia();
     }
     return;
   }
   // Later broadcasts are normally echoes of our own setGlobalSettings calls.
   if (hasValid) {
     const next = normalizeStored(incoming);
-    if (!stateEquals(next, state)) {
-      state = next;
-      runtimePaused = false;
-      saveDiskState(state);
-      void rebuild('external');
-    }
+    if (!stateEquals(next, state)) applyStoredState(next, 'external');
   }
 }
 
@@ -683,7 +1041,7 @@ function onGlobalSettings(rawSettings) {
 // ---------------------------------------------------------------------------
 function handleSetOptions(msg, action) {
   if (upload || uploadBusy) {
-    replyError(action, 'Wait for the GIF to finish first.');
+    replyError(action, 'Wait for the current file to finish first.');
     return;
   }
   const payload = msg.payload || {};
@@ -718,7 +1076,7 @@ function handleSetOptions(msg, action) {
 
 async function handleUseDemo(msg, action) {
   if (upload || uploadBusy) {
-    replyError(action, 'Wait for the GIF to finish first.');
+    replyError(action, 'Wait for the current file to finish first.');
     return;
   }
   const finish = (ok, message) => {
@@ -726,14 +1084,22 @@ async function handleUseDemo(msg, action) {
     sendToPI(action, { type: 'demoDone', ok, message: message || '' });
     broadcastStatus();
   };
-  if (!state.gifId && phase !== 'error') {
+  if (!state.gifId && !screensaverActive && phase !== 'error') {
     finish(true);
     return;
   }
-  const previous = { ...state, options: { ...state.options } };
+  const previous = normalizeStored(state);
   uploadBusy = true;
+  screensaverActive = false;
+  stopSaverTimer();
   runtimePaused = false;
-  state = { version: 1, gifId: '', gifName: DEMO_NAME, gifSize: 0, options: { ...state.options } };
+  state = normalizeStored({
+    ...state,
+    gifId: '',
+    gifName: DEMO_NAME,
+    gifSize: 0,
+    saver: { ...state.saver, running: false },
+  });
   persistState();
   try {
     const result = await rebuild('demo');
@@ -743,12 +1109,14 @@ async function handleUseDemo(msg, action) {
     } else if (result.cancelled) {
       finish(false, 'The demo switch was interrupted. Try again.');
     } else {
-      state = previous;
+      state = normalizeStored({ ...previous, saver: { ...previous.saver, running: false } });
+      screensaverActive = false;
       persistState();
       finish(false, result.message || 'Could not load the demo GIF.');
     }
   } catch (err) {
-    state = previous;
+    state = normalizeStored({ ...previous, saver: { ...previous.saver, running: false } });
+    screensaverActive = false;
     persistState();
     finish(false, 'Could not load the demo GIF.');
   } finally {
@@ -763,8 +1131,9 @@ function replyStatus(action) {
 function handleUploadStart(msg, action) {
   const p = msg.payload || {};
   const uploadId = typeof p.uploadId === 'string' ? p.uploadId.slice(0, 80) : '';
+  const target = p.target === 'playlist' ? 'playlist' : 'main';
   if (uploadBusy) {
-    replyError(action, 'Another GIF is still being prepared. Wait for it to finish.');
+    replyError(action, 'Another file is still being prepared. Wait for it to finish.');
     return;
   }
   if (upload) {
@@ -772,11 +1141,18 @@ function handleUploadStart(msg, action) {
     return;
   }
   const size = Math.floor(Number(p.size));
-  const name = cleanName(p.name);
+  const name = cleanName(p.name, target === 'playlist' ? 'Image' : 'My GIF');
   if (!uploadId) { replyError(action, 'The upload could not be started.'); return; }
-  if (!Number.isFinite(size) || size <= 0) { replyError(action, 'The selected GIF is empty.'); return; }
+  if (!Number.isFinite(size) || size <= 0) {
+    replyError(action, target === 'playlist' ? 'The selected file is empty.' : 'The selected GIF is empty.');
+    return;
+  }
   if (size > LIMITS.maxSourceBytes) {
-    replyError(action, `This GIF is ${formatBytes(size)}. The maximum is 32 MB.`);
+    replyError(action, `${target === 'playlist' ? 'This file is' : 'This GIF is'} ${formatBytes(size)}. The maximum is 32 MB.`);
+    return;
+  }
+  if (target === 'playlist' && state.saver.items.length >= MAX_SAVER_ITEMS) {
+    replyError(action, `The playlist is full (${MAX_SAVER_ITEMS} items). Remove an item first.`);
     return;
   }
   upload = {
@@ -786,9 +1162,10 @@ function handleUploadStart(msg, action) {
     received: 0,
     chunks: [],
     action: action || TILE_UUID,
+    target,
     startedAt: Date.now(),
   };
-  sendToPI(upload.action, { type: 'uploadReady', uploadId, size });
+  sendToPI(upload.action, { type: 'uploadReady', uploadId, size, target });
   broadcastStatus();
 }
 
@@ -802,7 +1179,7 @@ function abortUpload(message) {
 function handleUploadChunk(msg, action) {
   const p = msg.payload || {};
   if (!upload || p.uploadId !== upload.id) {
-    replyError(action, 'The upload expired. Choose the GIF again.');
+    replyError(action, 'The upload expired. Try again.');
     return;
   }
   if (typeof p.data !== 'string') { abortUpload('The upload data was not valid.'); return; }
@@ -829,7 +1206,7 @@ function handleUploadChunk(msg, action) {
 function handleUploadEnd(msg, action) {
   const p = msg.payload || {};
   if (!upload || p.uploadId !== upload.id) {
-    replyError(action, 'The upload expired. Choose the GIF again.');
+    replyError(action, 'The upload expired. Try again.');
     return;
   }
   const job = upload;
@@ -841,7 +1218,7 @@ function handleUploadEnd(msg, action) {
       outcome = await finishUpload(job);
     } catch (err) {
       log('Upload failed:', err && err.stack ? err.stack : String(err));
-      outcome = { ok: false, message: 'Could not prepare this GIF.' };
+      outcome = { ok: false, message: 'Could not prepare this file.' };
     }
     // Clear the busy flag before the terminal reply so the status that follows
     // uploadDone already shows the panel unlocked.
@@ -852,16 +1229,69 @@ function handleUploadEnd(msg, action) {
       ok: !!outcome.ok,
       message: outcome.ok ? '' : outcome.message || '',
     });
-    if (outcome.ok) log(`Uploaded GIF: ${job.name} (${formatBytes(job.size)})`);
+    if (outcome.ok) {
+      log(job.target === 'playlist'
+        ? `Added to screensaver playlist: ${job.name} (${formatBytes(job.size)})`
+        : `Uploaded GIF: ${job.name} (${formatBytes(job.size)})`);
+    }
     broadcastStatus();
   })();
 }
 
+async function finishPlaylistUpload(job, buffer) {
+  const fail = (message) => ({ ok: false, message });
+  if (state.saver.items.length >= MAX_SAVER_ITEMS) {
+    return fail(`The playlist is full (${MAX_SAVER_ITEMS} items). Remove an item first.`);
+  }
+  let meta;
+  try {
+    meta = inspectPlaylistMedia(buffer);
+  } catch (err) {
+    return fail(humanizeError(err));
+  }
+  const id = crypto.createHash('sha256').update(buffer).digest('hex').slice(0, 24);
+  if (state.saver.items.some((item) => item.id === id)) {
+    return fail('That file is already in the screensaver playlist.');
+  }
+  const item = { id, name: job.name, ...meta };
+  // Render the file once before saving it. Rejected files never touch the disk,
+  // and no saved playlist file exists outside the state keep-set.
+  try {
+    const cfg = computeDeckConfig();
+    await buildMediaFrames(buffer, state.options, { cols: cfg.cols, rows: cfg.rows, tileSize: cfg.tileSize }, {});
+  } catch (err) {
+    return fail(humanizeError(err));
+  }
+  // Check again after the await in case the playlist filled up or the same file
+  // arrived while the preflight build was running.
+  if (state.saver.items.length >= MAX_SAVER_ITEMS) {
+    return fail(`The playlist is full (${MAX_SAVER_ITEMS} items). Remove an item first.`);
+  }
+  if (state.saver.items.some((entry) => entry.id === id)) {
+    return fail('That file is already in the screensaver playlist.');
+  }
+  const file = path.join(MEDIA_DIR, `${id}.${MEDIA_EXT[item.format]}`);
+  try {
+    fs.mkdirSync(MEDIA_DIR, { recursive: true });
+    atomicWrite(file, buffer);
+  } catch (err) {
+    log('Could not save playlist file:', err.message);
+    return fail('The file could not be saved to disk.');
+  }
+  state = normalizeStored({
+    ...state,
+    saver: { ...state.saver, items: [...state.saver.items, item] },
+  });
+  persistState();
+  return { ok: true, message: '' };
+}
+
 async function finishUpload(job) {
   const fail = (message) => ({ ok: false, message });
-  if (job.received !== job.size) return fail('The upload was incomplete. Choose the GIF again.');
+  if (job.received !== job.size) return fail('The upload was incomplete. Try again.');
   const buffer = Buffer.concat(job.chunks);
   job.chunks = null;
+  if (job.target === 'playlist') return finishPlaylistUpload(job, buffer);
 
   try {
     inspectGif(buffer);
@@ -879,14 +1309,16 @@ async function finishUpload(job) {
     return fail('The GIF could not be saved to disk.');
   }
 
-  const previous = { ...state, options: { ...state.options } };
-  state = {
-    version: 1,
+  const previous = normalizeStored(state);
+  screensaverActive = false;
+  stopSaverTimer();
+  state = normalizeStored({
+    ...state,
     gifId,
     gifName: job.name,
     gifSize: buffer.length,
-    options: { ...state.options },
-  };
+    saver: { ...state.saver, running: false },
+  });
   runtimePaused = false;
   persistState();
 
@@ -897,11 +1329,128 @@ async function finishUpload(job) {
   }
   const stillCurrent = state.gifId === gifId;
   if (stillCurrent) {
-    state = previous;
+    state = normalizeStored({ ...previous, saver: { ...previous.saver, running: false } });
+    screensaverActive = false;
     persistState();
   }
   try { if (state.gifId !== gifId && fs.existsSync(file)) fs.unlinkSync(file); } catch (_) { /* ignore */ }
   return fail(result.message || 'Could not prepare this GIF.');
+}
+
+function handleStartScreensaver(action) {
+  if (upload || uploadBusy) {
+    replyError(action, 'Wait for the current file to finish first.');
+    return;
+  }
+  if (screensaverActive) {
+    replyStatus(action);
+    return;
+  }
+  if (!state.saver.items.length) {
+    replyError(action, 'Add at least one GIF or image to the playlist first.');
+    return;
+  }
+  const first = firstAvailableSaverIndex(0);
+  if (first < 0) {
+    replyError(action, 'The playlist files are missing. Add them again.');
+    return;
+  }
+  state.saver.running = true;
+  persistState();
+  screensaverActive = true;
+  runtimePaused = false;
+  saverIndex = first;
+  void rebuild('screensaver-start');
+}
+
+function handleStopScreensaver(action) {
+  if (!screensaverActive && !state.saver.running) {
+    replyStatus(action);
+    return;
+  }
+  stopScreensaverInternal('screensaver-stop');
+}
+
+function handleSetSaverOptions(msg, action) {
+  const p = msg.payload || {};
+  const sec = Number(p.intervalSec);
+  if (!SAVER_INTERVALS_SEC.includes(sec)) {
+    replyError(action, 'Choose a screensaver time of 30 seconds, 1 minute, 2 minutes, or 5 minutes.');
+    return;
+  }
+  if (state.saver.intervalSec === sec) {
+    replyStatus(action);
+    return;
+  }
+  state.saver.intervalSec = sec;
+  persistState();
+  if (screensaverActive && phase === 'ready') {
+    saverDueAt = Date.now() + saverIntervalMs();
+    scheduleSaverTick();
+  }
+  broadcastStatus();
+}
+
+function handleRemoveSaverItem(msg, action) {
+  if (upload || uploadBusy) {
+    replyError(action, 'Wait for the current file to finish first.');
+    return;
+  }
+  const p = msg.payload || {};
+  const id = typeof p.id === 'string' ? p.id : '';
+  const idx = state.saver.items.findIndex((item) => item.id === id);
+  if (idx < 0) {
+    replyStatus(action);
+    return;
+  }
+  const wasCurrent = screensaverActive && idx === saverIndex;
+  state.saver.items.splice(idx, 1);
+  if (screensaverActive) {
+    if (!state.saver.items.length) {
+      stopScreensaverInternal('screensaver-empty');
+      pruneMedia();
+      return;
+    }
+    if (wasCurrent) {
+      saverIndex = saverIndex % state.saver.items.length;
+      state = normalizeStored(state);
+      persistState();
+      pruneMedia();
+      void rebuild('screensaver-next');
+      return;
+    }
+    if (idx < saverIndex) saverIndex--;
+  }
+  state = normalizeStored(state);
+  persistState();
+  pruneMedia();
+  broadcastStatus();
+}
+
+function handleMoveSaverItem(msg, action) {
+  if (upload || uploadBusy) {
+    replyError(action, 'Wait for the current file to finish first.');
+    return;
+  }
+  const p = msg.payload || {};
+  const id = typeof p.id === 'string' ? p.id : '';
+  const delta = p.direction === 'up' ? -1 : p.direction === 'down' ? 1 : 0;
+  const idx = state.saver.items.findIndex((item) => item.id === id);
+  const target = idx + delta;
+  if (!delta || idx < 0 || target < 0 || target >= state.saver.items.length) {
+    replyStatus(action);
+    return;
+  }
+  const currentId = screensaverActive && state.saver.items[saverIndex] ? state.saver.items[saverIndex].id : '';
+  const items = [...state.saver.items];
+  [items[idx], items[target]] = [items[target], items[idx]];
+  state = normalizeStored({ ...state, saver: { ...state.saver, items } });
+  if (currentId) {
+    const nextIndex = state.saver.items.findIndex((item) => item.id === currentId);
+    if (nextIndex >= 0) saverIndex = nextIndex;
+  }
+  persistState();
+  broadcastStatus();
 }
 
 function pruneGifs(activeId) {
@@ -947,6 +1496,21 @@ function handlePiMessage(msg) {
     case 'uploadEnd':
       handleUploadEnd(msg, action);
       break;
+    case 'startScreensaver':
+      handleStartScreensaver(action);
+      break;
+    case 'stopScreensaver':
+      handleStopScreensaver(action);
+      break;
+    case 'setSaverOptions':
+      handleSetSaverOptions(msg, action);
+      break;
+    case 'removeSaverItem':
+      handleRemoveSaverItem(msg, action);
+      break;
+    case 'moveSaverItem':
+      handleMoveSaverItem(msg, action);
+      break;
     default:
       replyError(action, 'Unknown request.');
   }
@@ -969,7 +1533,7 @@ function onPropertyInspectorDidDisappear(msg) {
   const context = typeof msg.context === 'string' ? msg.context : '';
   const had = context ? piActionContexts.delete(context) : false;
   if (upload) {
-    abortUpload('The settings panel closed before the upload finished. Choose the GIF again.');
+    abortUpload('The settings panel closed before the upload finished. Try again.');
     return;
   }
   if (had) broadcastStatus();
@@ -1005,8 +1569,10 @@ function syncDeck(newInstance) {
   if (hasPlayableInstances()) {
     if (!runtimePaused && !playTimer) startPlayback(false);
     else if (runtimePaused) paintAll(currentFrameIndex);
+    if (screensaverActive && !saverTimer) scheduleSaverTick();
   } else {
     stopTimer();
+    stopSaverTimer();
   }
 }
 
@@ -1058,7 +1624,10 @@ function onMessage(raw) {
       onWillDisappear(msg);
       break;
     case 'keyUp':
-      if (!msg.action || msg.action === TILE_UUID) togglePause();
+      if (!msg.action || msg.action === TILE_UUID) {
+        if (screensaverActive) stopScreensaverInternal('screensaver-wake');
+        else togglePause();
+      }
       break;
     case 'keyDown':
       break;
@@ -1086,6 +1655,10 @@ function onMessage(raw) {
         frameDueAt = Date.now() + frameSet.frames[currentFrameIndex].delayMs;
         scheduleTick();
       }
+      if (screensaverActive && phase === 'ready' && frameSet) {
+        saverDueAt = Date.now() + saverIntervalMs();
+        scheduleSaverTick();
+      }
       break;
     default:
       break;
@@ -1100,6 +1673,7 @@ function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   stopTimer();
+  stopSaverTimer();
   if (geometryTimer) clearTimeout(geometryTimer);
   if (buildHandle) buildHandle.cancelled = true;
   try { if (ws) ws.close(); } catch (_) { /* ignore */ }
@@ -1122,17 +1696,36 @@ function start() {
   }
   try {
     fs.mkdirSync(GIFS_DIR, { recursive: true });
+    fs.mkdirSync(MEDIA_DIR, { recursive: true });
   } catch (err) {
     log('Could not create data folder:', err.message);
   }
+  if (diskUpgraded) {
+    saveDiskState(state);
+    diskUpgraded = false;
+  }
   pruneGifs(state.gifId);
+  if (state.saver.running) {
+    const first = firstAvailableSaverIndex(0);
+    if (first >= 0) {
+      screensaverActive = true;
+      saverIndex = first;
+    } else {
+      state = normalizeStored({ ...state, saver: { ...state.saver, running: false } });
+      saveDiskState(state);
+    }
+  }
+  pruneMedia();
 
   ws = new WSClient(PORT, '127.0.0.1', {
     onOpen: () => {
       connected = true;
       ws.send(JSON.stringify({ event: REGISTER_EVENT, uuid: PLUGIN_UUID }));
       ws.send(JSON.stringify({ event: 'getGlobalSettings', context: PLUGIN_UUID }));
-      log(`Connected on port ${PORT} as ${PLUGIN_UUID}; saved state: ${state.gifId ? state.gifName : DEMO_NAME}`);
+      const savedLabel = screensaverActive
+        ? `screensaver (${state.saver.items.length} playlist ${state.saver.items.length === 1 ? 'item' : 'items'})`
+        : (state.gifId ? state.gifName : DEMO_NAME);
+      log(`Connected on port ${PORT} as ${PLUGIN_UUID}; saved state: ${savedLabel}`);
       if (!startupStarted) {
         startupStarted = true;
         void rebuild('startup');
@@ -1146,7 +1739,7 @@ function start() {
 
   const uploadGuard = setInterval(() => {
     if (upload && Date.now() - upload.startedAt > STALE_UPLOAD_MS) {
-      abortUpload('The upload timed out. Choose the GIF again.');
+      abortUpload('The upload timed out. Try again.');
     }
   }, 30000);
   if (uploadGuard.unref) uploadGuard.unref();

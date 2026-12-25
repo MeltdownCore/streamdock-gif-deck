@@ -329,6 +329,23 @@ function renderTile(rgba, srcW, xMap, yMap, size, out) {
   }
 }
 
+/** Render and PNG-encode all key tiles for one composited RGBA frame. */
+function tileRgbaFrame(rgba, srcW, sampler, panel) {
+  const tileCount = panel.tiles.length;
+  const tiles = new Array(tileCount);
+  let bytes = 0;
+  for (let t = 0; t < tileCount; t++) {
+    const tile = panel.tiles[t];
+    const rgb = new Uint8Array(tile.size * tile.size * 3);
+    renderTile(rgba, srcW, sampler.cols[tile.col], sampler.rows[tile.row], tile.size, rgb);
+    const png = encodePngRgb(tile.size, tile.size, rgb, 6);
+    const url = 'data:image/png;base64,' + png.toString('base64');
+    bytes += url.length;
+    tiles[t] = url;
+  }
+  return { tiles, bytes };
+}
+
 /**
  * Decode and tile a GIF into data-URL key frames.
  *
@@ -350,30 +367,20 @@ async function buildFrames(buffer, rawOptions, layout, hooks) {
   });
   const sampler = buildSampler(panel, width, height, options.fit);
   const frames = [];
-  const tileCount = panel.tiles.length;
   let cacheBytes = 0;
   let durationMs = 0;
   let processed = 0;
 
   for await (const composite of iterateCompositeFrames(reader, width, height, hooks)) {
-    const { canvas, index, info, baseDelayMs } = composite;
+    const { canvas, index, baseDelayMs } = composite;
     const delayMs = speedDelay(baseDelayMs, options.speed);
-    const tiles = new Array(tileCount);
-
-    for (let t = 0; t < tileCount; t++) {
-      const tile = panel.tiles[t];
-      const rgb = new Uint8Array(tile.size * tile.size * 3);
-      renderTile(canvas, width, sampler.cols[tile.col], sampler.rows[tile.row], tile.size, rgb);
-      const png = encodePngRgb(tile.size, tile.size, rgb, 6);
-      const url = 'data:image/png;base64,' + png.toString('base64');
-      cacheBytes += url.length;
-      if (cacheBytes > LIMITS.maxCacheBytes) {
-        throw new GifError(
-          'too_much_memory',
-          'This GIF has too much detail to prepare. Try a smaller size, fewer frames, or a shorter loop.'
-        );
-      }
-      tiles[t] = url;
+    const { tiles, bytes } = tileRgbaFrame(canvas, width, sampler, panel);
+    cacheBytes += bytes;
+    if (cacheBytes > LIMITS.maxCacheBytes) {
+      throw new GifError(
+        'too_much_memory',
+        'This GIF has too much detail to prepare. Try a smaller size, fewer frames, or a shorter loop.'
+      );
     }
 
     frames.push({ tiles, delayMs, baseDelayMs });
@@ -387,6 +394,8 @@ async function buildFrames(buffer, rawOptions, layout, hooks) {
   if (!frames.length) throw new GifError('no_frames', 'This GIF has no frames.');
 
   return {
+    kind: 'gif',
+    format: 'gif',
     width,
     height,
     loopCount: inspect.loopCount,
@@ -414,5 +423,6 @@ module.exports = {
   buildPanel,
   buildSampler,
   renderTile,
+  tileRgbaFrame,
   buildFrames,
 };

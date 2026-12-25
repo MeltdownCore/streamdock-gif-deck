@@ -31,6 +31,7 @@ const PI_ACTION_RUN1 = 'pi-action-run1';
 const PI_ACTION_RUN2 = 'pi-action-run2';
 const PI_ACTION_REOPEN = 'pi-action-reopen';
 const CHUNK_SIZE = 48 * 1024;
+const SAVER_TEST_MS = 1500;
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 let checkCount = 0;
@@ -504,6 +505,226 @@ async function testGifEngine() {
   check(threw, 'cancelled build rejects with CancelledError');
 }
 
+async function testImageEngine() {
+  const { PNG } = require('pngjs');
+  const jpeg = require('jpeg-js');
+  const { detectMediaFormat, inspectImage, buildStillFrames } = require('../src/plugin/image-engine.js');
+  const { LIMITS } = require('../src/plugin/gif-engine.js');
+
+  // Format detection from magic bytes.
+  eq(detectMediaFormat(Buffer.alloc(0)), '', 'empty buffer has no media format');
+  eq(detectMediaFormat(Buffer.from('just some text')), '', 'text is not a media format');
+  eq(detectMediaFormat(Buffer.from('GIF89a')), 'gif', 'GIF magic detected');
+  eq(detectMediaFormat(PNG_SIG), 'png', 'PNG magic detected');
+  eq(detectMediaFormat(Buffer.from([0xff, 0xd8, 0xff, 0xe0])), 'jpeg', 'JPEG magic detected');
+
+  // PNG decode (RGBA, including alpha).
+  const png = new PNG({ width: 6, height: 4 });
+  for (let y = 0; y < 4; y++) {
+    for (let x = 0; x < 6; x++) {
+      const o = (y * 6 + x) * 4;
+      png.data[o] = 255; png.data[o + 1] = 0; png.data[o + 2] = 0; png.data[o + 3] = x === 5 ? 128 : 255;
+    }
+  }
+  const pngBuf = PNG.sync.write(png);
+  let info = inspectImage(pngBuf);
+  eq(info.format, 'png', 'PNG format');
+  eq(info.width, 6, 'PNG width');
+  eq(info.height, 4, 'PNG height');
+  eq(info.bytes, pngBuf.length, 'PNG byte size');
+  eq(info.data.length, 6 * 4 * 4, 'PNG RGBA data length');
+  eq(Array.from(info.data.subarray(0, 4)).join(','), '255,0,0,255', 'PNG opaque pixel');
+  eq(info.data[((0 * 6 + 5) * 4) + 3], 128, 'PNG alpha channel kept');
+
+  // RGB PNG written without alpha.
+  const rgbPng = PNG.sync.write(png, { colorType: 2, inputHasAlpha: true });
+  info = inspectImage(rgbPng);
+  eq(info.format, 'png', 'RGB PNG format');
+  eq(Array.from(info.data.subarray(0, 4)).join(','), '255,0,0,255', 'RGB PNG decodes to opaque RGBA');
+
+  // JPEG decode (baseline encoder from jpeg-js).
+  const jw = 16, jh = 8;
+  const rawJpeg = Buffer.alloc(jw * jh * 4);
+  for (let i = 0; i < jw * jh; i++) {
+    rawJpeg[i * 4] = 0; rawJpeg[i * 4 + 1] = 255; rawJpeg[i * 4 + 2] = 0; rawJpeg[i * 4 + 3] = 255;
+  }
+  const jpegBuf = jpeg.encode({ data: rawJpeg, width: jw, height: jh }, 90).data;
+  eq(detectMediaFormat(jpegBuf), 'jpeg', 'JPEG encoded buffer detected');
+  info = inspectImage(jpegBuf);
+  eq(info.format, 'jpeg', 'JPEG format');
+  eq(info.width, jw, 'JPEG width');
+  eq(info.height, jh, 'JPEG height');
+  eq(info.data.length, jw * jh * 4, 'JPEG RGBA data length');
+  check(info.data[1] > 200 && info.data[0] < 40 && info.data[2] < 40, 'JPEG decodes to green pixels');
+  eq(info.bytes, jpegBuf.length, 'JPEG byte size');
+
+  // Limits and errors.
+  const expectErr = (fn, code, re, label) => {
+    let err = null;
+    try { fn(); } catch (e) { err = e; }
+    check(!!err && err.code === code && re.test(err.message || ''), label + ' (' + (err && err.message) + ')');
+  };
+  expectErr(() => inspectImage(Buffer.alloc(0)), 'empty', /empty/, 'empty image rejected');
+  expectErr(() => inspectImage(Buffer.from('plain text')), 'not_image', /not a PNG or JPEG/, 'text image rejected');
+  const badPng = Buffer.concat([PNG_SIG, Buffer.from('garbage-not-a-png')]);
+  expectErr(() => inspectImage(badPng), 'corrupt', /PNG image is damaged/, 'corrupt PNG rejected');
+  const badJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x02, 0x00, 0x00]);
+  expectErr(() => inspectImage(badJpeg), 'corrupt', /JPEG image is damaged/, 'corrupt JPEG rejected');
+  const hugeHeader = Buffer.alloc(33);
+  PNG_SIG.copy(hugeHeader, 0);
+  hugeHeader.writeUInt32BE(13, 8); hugeHeader.write('IHDR', 12, 'ascii');
+  hugeHeader.writeUInt32BE(3000, 16); hugeHeader.writeUInt32BE(10, 20);
+  expectErr(() => inspectImage(hugeHeader), 'too_big', /2048/, 'oversized PNG rejected from IHDR');
+  const overBytes = Buffer.alloc(LIMITS.maxSourceBytes + 1);
+  PNG_SIG.copy(overBytes, 0);
+  expectErr(() => inspectImage(overBytes), 'too_large', /32 MB/, 'oversized image bytes rejected');
+
+  // Still-frame layout uses the same panel sampler as GIF frames.
+  for (let i = 0; i < 6 * 4; i++) png.data[i * 4 + 3] = 255; // fully opaque fixture
+  const red = inspectImage(PNG.sync.write(png));
+  const still = buildStillFrames(red, { fit: 'fill', gaps: true, speed: 1 }, { cols: 5, rows: 3, tileSize: 48 });
+  eq(still.kind, 'image', 'still kind');
+  eq(still.format, 'png', 'still format');
+  eq(still.width, 6, 'still width');
+  eq(still.height, 4, 'still height');
+  eq(still.frames.length, 1, 'still has one frame');
+  eq(still.frames[0].tiles.length, 15, 'still gives 15 tiles');
+  eq(still.frames[0].delayMs, 0, 'still frame delay is 0');
+  eq(still.durationMs, 0, 'still duration is 0');
+  eq(still.panel.cols, 5, 'still panel cols');
+  eq(still.panel.rows, 3, 'still panel rows');
+  check(still.cacheBytes > 0 && still.cacheBytes <= LIMITS.maxCacheBytes, 'still cache size is recorded');
+  const tilePng = decodeDataUrlPng(still.frames[0].tiles[0]);
+  check(tilePng.width === 48 && tilePng.height === 48, 'still tile is 48x48');
+  eq(new Set(still.frames[0].tiles).size, 1, 'solid image yields identical tiles');
+  const rgb = decodePngRgb(tilePng.buf);
+  eq(Array.from(rgb.subarray(0, 3)).join(','), '255,0,0', 'still tile pixel is red');
+
+  // Fit mode adds black bars around a wide image.
+  const wideData = Buffer.alloc(8 * 2 * 4, 255);
+  const wide = buildStillFrames(
+    { format: 'png', width: 8, height: 2, data: wideData, bytes: 123 },
+    { fit: 'fit', gaps: false, speed: 1 },
+    { cols: 5, rows: 3, tileSize: 48 }
+  );
+  eq(wide.durationMs, 0, 'wide still duration');
+  eq(wide.sourceBytes, 123, 'source bytes kept');
+  const fitRgb = decodePngRgb(decodeDataUrlPng(wide.frames[0].tiles[0]).buf);
+  check(fitRgb[0] === 0 && fitRgb[1] === 0 && fitRgb[2] === 0, 'fit mode adds black bars for wide images');
+  const fill = buildStillFrames(
+    { format: 'png', width: 8, height: 2, data: wideData, bytes: 123 },
+    { fit: 'fill', gaps: false, speed: 1 },
+    { cols: 5, rows: 3, tileSize: 48 }
+  );
+  const fillRgb = decodePngRgb(decodeDataUrlPng(fill.frames[0].tiles[0]).buf);
+  check(fillRgb[0] > 200 && fillRgb[1] > 200 && fillRgb[2] > 200, 'fill mode crops to white image content');
+}
+
+async function testPiClientErrors() {
+  const vm = require('vm');
+  const source = fs.readFileSync(path.join(ROOT, 'src', 'propertyInspector', 'pi.js'), 'utf8');
+  function makeElement() {
+    const classes = new Set();
+    return {
+      style: {}, disabled: false, checked: false, value: '', textContent: '', innerHTML: '',
+      title: '', tabIndex: 0, files: null, className: '',
+      classList: {
+        add(...names) { names.forEach((n) => classes.add(n)); },
+        remove(...names) { names.forEach((n) => classes.delete(n)); },
+        toggle(name, force) {
+          const on = force === undefined ? !classes.has(name) : !!force;
+          if (on) classes.add(name); else classes.delete(name);
+          return on;
+        },
+        contains(name) { return classes.has(name); },
+      },
+      setAttribute(name, value) { this['attr_' + name] = String(value); },
+      getAttribute(name) { return this['attr_' + name]; },
+      addEventListener() {},
+      appendChild() {},
+      querySelectorAll() { return []; },
+    };
+  }
+  const elements = new Map();
+  const document = {
+    activeElement: null,
+    getElementById(id) {
+      if (!elements.has(id)) elements.set(id, makeElement());
+      return elements.get(id);
+    },
+    createElement() { return makeElement(); },
+    createTextNode(text) { return { textContent: String(text) }; },
+  };
+  const context = vm.createContext({
+    document,
+    window: {},
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    btoa: (s) => Buffer.from(String(s), 'binary').toString('base64'),
+  });
+  vm.runInContext(source, context, { filename: 'pi.js' });
+  const result = await vm.runInContext(`(async () => {
+    window.__sent = [];
+    ws = { readyState: 1, closed: false, send: function (text) { window.__sent.push(JSON.parse(text)); } };
+    pendingWait = null; localUpload = null; demoBusy = false; latestStatus = null;
+    message = { text: '', kind: 'info', source: '', sticky: false, timer: null };
+    const out = {};
+    // 1. An error reply settles uploadStart at once with the real message.
+    localUpload = { phase: 'uploading', sent: 0, total: 10, target: 'playlist', fileIndex: 0, fileCount: 1 };
+    let p = requestWait({ type: 'uploadStart', uploadId: 'u1', name: 'Full.png', size: 10, target: 'playlist' }, 'uploadReady', 'u1', 400);
+    dispatchPluginPayload({ type: 'error', message: 'The playlist is full (200 items). Remove an item first.' });
+    try { await p; out.err1 = 'resolved'; } catch (err) { out.err1 = err.message; setLocalMessage(err.message, 'error', false); }
+    localUpload = null;
+    out.pendingAfterError = pendingWait === null;
+    out.msg1 = message.text;
+    out.kind1 = message.kind;
+    // 2. An aborted upload settles an uploadAck wait.
+    p = requestWait({ type: 'uploadChunk', uploadId: 'u2', data: 'AA==' }, 'uploadAck', 'u2', 400);
+    dispatchPluginPayload({ type: 'uploadDone', uploadId: 'u2', ok: false, message: 'The upload size did not match the file.' });
+    try { await p; out.err2 = 'resolved'; } catch (err) { out.err2 = err.message; }
+    out.pendingAfterAbort = pendingWait === null;
+    // 3. An abort for another upload id does not settle this wait; a matching ack does.
+    p = requestWait({ type: 'uploadChunk', uploadId: 'u3', data: 'AA==' }, 'uploadAck', 'u3', 400);
+    dispatchPluginPayload({ type: 'uploadDone', uploadId: 'other', ok: false, message: 'Not mine.' });
+    out.pendingAfterOther = pendingWait !== null;
+    dispatchPluginPayload({ type: 'uploadAck', uploadId: 'u3', received: 1 });
+    try { await p; out.ack3 = 'resolved'; } catch (err) { out.ack3 = err.message; }
+    out.pendingAfterAck = pendingWait === null;
+    // 4. An error reply during uploadEnd settles it at once.
+    p = requestWait({ type: 'uploadEnd', uploadId: 'u4' }, 'uploadDone', 'u4', 400);
+    dispatchPluginPayload({ type: 'error', message: 'The upload expired. Try again.' });
+    try { await p; out.err4 = 'resolved'; } catch (err) { out.err4 = err.message; }
+    // 5. A rejected demo switch releases the demo lock and shows the reason.
+    demoBusy = true;
+    dispatchPluginPayload({ type: 'error', message: 'Wait for the current file to finish first.' });
+    out.demoBusy = demoBusy;
+    out.demoMsg = message.text;
+    // 6. A normal uploadDone resolves and clears the pending wait.
+    p = requestWait({ type: 'uploadEnd', uploadId: 'u5' }, 'uploadDone', 'u5', 400);
+    dispatchPluginPayload({ type: 'uploadDone', uploadId: 'u5', ok: true });
+    try { await p; out.ok5 = 'resolved'; } catch (err) { out.ok5 = err.message; }
+    out.pendingAfterDone = pendingWait === null;
+    return out;
+  })()`, context);
+  eq(result.err1, 'The playlist is full (200 items). Remove an item first.', 'PI shows the uploadStart error');
+  eq(result.pendingAfterError, true, 'PI clears the pending uploadStart wait');
+  eq(result.msg1, 'The playlist is full (200 items). Remove an item first.', 'PI shows the real uploadStart error text');
+  eq(result.kind1, 'error', 'PI shows the uploadStart error as an error');
+  eq(result.err2, 'The upload size did not match the file.', 'PI settles an aborted chunk upload');
+  eq(result.pendingAfterAbort, true, 'PI clears the pending chunk wait');
+  eq(result.pendingAfterOther, true, 'PI ignores an abort for another upload id');
+  eq(result.ack3, 'resolved', 'PI resolves a matching uploadAck');
+  eq(result.pendingAfterAck, true, 'PI clears the pending wait after an ack');
+  eq(result.err4, 'The upload expired. Try again.', 'PI settles uploadEnd on an error');
+  eq(result.demoBusy, false, 'PI releases the demo lock on an error');
+  eq(result.demoMsg, 'Wait for the current file to finish first.', 'PI shows the demo error');
+  eq(result.ok5, 'resolved', 'PI resolves a successful uploadDone');
+  eq(result.pendingAfterDone, true, 'PI clears the pending wait after uploadDone');
+}
+
 // ---------------------------------------------------------------------------
 // Mock host helpers for integration tests
 // ---------------------------------------------------------------------------
@@ -528,6 +749,38 @@ function makeUploadGif() {
     gw.addFrame(0, 0, w, h, pixels, { delay: 10, disposal: 1 });
   }
   return Buffer.from(buf.subarray(0, gw.end()));
+}
+
+function makeStillPng() {
+  const { PNG } = require('pngjs');
+  const w = 96, h = 64;
+  const png = new PNG({ width: w, height: h });
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const o = (y * w + x) * 4;
+      png.data[o] = (x * 2) & 255;
+      png.data[o + 1] = 40 + ((y * 2) & 127);
+      png.data[o + 2] = 220;
+      png.data[o + 3] = 255;
+    }
+  }
+  return PNG.sync.write(png);
+}
+
+function makeStillJpeg() {
+  const jpeg = require('jpeg-js');
+  const w = 80, h = 60;
+  const data = Buffer.alloc(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const o = (y * w + x) * 4;
+      data[o] = 240 - ((x * 2) & 63);
+      data[o + 1] = 90 + ((y * 2) & 63);
+      data[o + 2] = 30;
+      data[o + 3] = 255;
+    }
+  }
+  return jpeg.encode({ data, width: w, height: h }, 88).data;
 }
 
 function debugSummary(host, child) {
@@ -556,7 +809,7 @@ function debugSummary(host, child) {
   return lines.join('\n');
 }
 
-function spawnPlugin({ pluginDir, dataDir, tmpRoot, host }) {
+function spawnPlugin({ pluginDir, dataDir, tmpRoot, host, saverMs }) {
   const args = [
     path.join(pluginDir, 'plugin', 'index.js'),
     '-port', String(host.port),
@@ -564,7 +817,7 @@ function spawnPlugin({ pluginDir, dataDir, tmpRoot, host }) {
     '-registerEvent', 'registerPlugin',
     '-info', JSON.stringify({
       application: { platform: 'windows', version: '3.10.206.1103', language: 'en' },
-      plugin: { uuid: PLUGIN_UUID, version: '1.0.0' },
+      plugin: { uuid: PLUGIN_UUID, version: '1.1.0' },
       devices: [
         { id: 'CN001V3Device', name: 'Soomfon Stream Dock CN001', size: { columns: 5, rows: 3 }, type: 0 },
       ],
@@ -577,6 +830,7 @@ function spawnPlugin({ pluginDir, dataDir, tmpRoot, host }) {
       GIFDECK_PLUGIN_ROOT: pluginDir,
       GIFDECK_DATA_DIR: dataDir,
       APPDATA: path.join(tmpRoot, 'appdata-unused'),
+      ...(saverMs ? { GIFDECK_TEST_SAVER_MS: String(saverMs) } : {}),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
@@ -693,6 +947,8 @@ async function main() {
 
   await step('PNG writer round-trip', async () => { testPngEncoder(); });
   await step('GIF engine: delays, disposal, errors, 5x3 tiling, cancel', async () => { testGifEngine(); });
+  await step('Image engine: PNG/JPEG decode, limits, still-frame tiling', async () => { await testImageEngine(); });
+  await step('Property Inspector client: errors and aborted uploads settle waits', async () => { await testPiClientErrors(); });
 
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gifdeck-selftest-'));
   const pluginDir = path.join(tmpRoot, 'com.freebuff.streamdock.gifdeck.sdPlugin');
@@ -714,7 +970,7 @@ async function main() {
     await host.start();
 
     await step('Plugin registers, loads defaults, and prepares the bundled demo', async () => {
-      child = spawnPlugin({ pluginDir, dataDir, tmpRoot, host });
+      child = spawnPlugin({ pluginDir, dataDir, tmpRoot, host, saverMs: SAVER_TEST_MS });
       await host.waitFor(
         (m) => m.event === 'registerPlugin' && m.uuid === PLUGIN_UUID,
         'registerPlugin', 0, 8000
@@ -735,7 +991,19 @@ async function main() {
         'ready demo status', 0, 30000
       );
       checkPiRouting(host, PI_ACTION_RUN1, appearFrom, 'initial panel');
-      eq(status.version, '1.0.0', 'status version');
+      eq(status.version, '1.1.0', 'status version');
+      eq(status.gif.kind, 'gif', 'demo status kind');
+      eq(status.gif.format, 'gif', 'demo status format');
+      eq(status.main.name, 'Demo animation', 'main name');
+      eq(status.main.demo, true, 'main is demo');
+      eq(status.screensaver.active, false, 'screensaver off at start');
+      eq(status.screensaver.running, false, 'screensaver not running at start');
+      eq(status.screensaver.intervalSec, 60, 'default screensaver interval');
+      eq(status.screensaver.items.length, 0, 'empty playlist at start');
+      eq(status.screensaver.maxItems, 200, 'playlist cap');
+      eq(status.screensaver.intervals.join(','), '30,60,120,300', 'screensaver interval choices');
+      eq(status.screensaver.index, -1, 'no playlist index at start');
+      eq(status.screensaver.nextChangeMs, 0, 'no countdown at start');
       eq(status.gif.name, 'Demo animation', 'demo GIF name');
       eq(status.gif.width, 620, 'demo width');
       eq(status.gif.height, 357, 'demo height');
@@ -884,14 +1152,34 @@ async function main() {
 
     const uploadGif = makeUploadGif();
     check(uploadGif.length > CHUNK_SIZE, 'upload fixture is larger than one chunk');
+    const pngFixture = makeStillPng();
+    const jpgFixture = makeStillJpeg();
+    const shaId = (buf) => crypto.createHash('sha256').update(buf).digest('hex').slice(0, 24);
+    const gifItemId = shaId(uploadGif);
+    const pngItemId = shaId(pngFixture);
+    const jpgItemId = shaId(jpgFixture);
+    check(pngFixture.length < CHUNK_SIZE && jpgFixture.length < CHUNK_SIZE, 'image fixtures fit one chunk');
 
-    async function uploadViaPI(data, name) {
+    async function currentStatus() {
+      const from = host.log.length;
+      host.sendToPlugin({ type: 'getStatus' });
+      const msg = await host.waitFor(
+        (m) => m.event === 'sendToPropertyInspector' && m.payload && m.payload.type === 'status',
+        'status reply', from, 3000
+      );
+      return msg.payload;
+    }
+
+    async function uploadViaPI(data, name, target) {
       const uploadId = 'u' + Math.random().toString(36).slice(2, 10);
+      const wantTarget = target || 'main';
       let from = host.log.length;
-      host.sendToPlugin({ type: 'uploadStart', uploadId, name, size: data.length });
+      const startPayload = { type: 'uploadStart', uploadId, name, size: data.length };
+      if (target) startPayload.target = target;
+      host.sendToPlugin(startPayload);
       await host.waitFor(
         (m) => m.event === 'sendToPropertyInspector' && m.payload && m.payload.type === 'uploadReady' &&
-          m.payload.uploadId === uploadId && m.payload.size === data.length,
+          m.payload.uploadId === uploadId && m.payload.size === data.length && m.payload.target === wantTarget,
         'uploadReady', from, 5000
       );
       let offset = 0;
@@ -960,7 +1248,10 @@ async function main() {
       const stateFile = path.join(dataDir, 'state.json');
       check(fs.existsSync(stateFile), 'state.json exists');
       const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-      eq(state.version, 1, 'state version');
+      eq(state.version, 2, 'state version');
+      eq(state.saver.running, false, 'state saver running');
+      eq(state.saver.intervalSec, 60, 'state saver interval');
+      eq(state.saver.items.length, 0, 'state saver items');
       eq(state.gifId, savedId, 'state gifId');
       eq(state.gifName, 'Test Clip.gif', 'state gifName');
       eq(state.gifSize, uploadGif.length, 'state gifSize');
@@ -1008,12 +1299,338 @@ async function main() {
       eq(fs.readdirSync(path.join(dataDir, 'gifs')).join(','), `${savedId}.gif`, 'no extra GIF file after failure');
     });
 
-    await step('Restart restores the saved GIF when app settings are empty', async () => {
+    await step('Screensaver playlist: rejects bad files and adds GIF, PNG and JPG', async () => {
+      const stepFrom = host.log.length;
+      const mediaDir = path.join(dataDir, 'media');
+      // A non-media file is rejected.
+      let done = (await uploadViaPI(Buffer.from('hello, not an image'), 'Notes.txt', 'playlist')).payload;
+      eq(done.ok, false, 'non-media playlist upload rejected');
+      check(/not a GIF, PNG, or JPEG/i.test(done.message || ''), 'non-media message names the supported formats');
+      // Oversized file is rejected at uploadStart.
+      let from = host.log.length;
+      host.sendToPlugin({ type: 'uploadStart', uploadId: 'too-big-saver', name: 'Huge.png', size: 40 * 1024 * 1024, target: 'playlist' });
+      const err = await host.waitFor(
+        (m) => m.event === 'sendToPropertyInspector' && m.payload && m.payload.type === 'error',
+        'playlist oversize error', from, 3000
+      );
+      check(/This file is/.test(err.payload.message) && /32 MB/.test(err.payload.message), 'playlist oversize error mentions the file and 32 MB');
+      // A PNG header with dimensions above 2048 is rejected before any pixel decode.
+      const hugeHeader = Buffer.alloc(33);
+      PNG_SIG.copy(hugeHeader, 0);
+      hugeHeader.writeUInt32BE(13, 8); hugeHeader.write('IHDR', 12, 'ascii');
+      hugeHeader.writeUInt32BE(4000, 16); hugeHeader.writeUInt32BE(16, 20);
+      done = (await uploadViaPI(hugeHeader, 'Huge.png', 'playlist')).payload;
+      eq(done.ok, false, 'oversized-dimension PNG rejected');
+      check(/2048/.test(done.message || ''), 'dimension error states the 2048 limit');
+      let status = await currentStatus();
+      eq(status.screensaver.items.length, 0, 'rejected files never enter the playlist');
+      eq(status.screensaver.active, false, 'screensaver stays off');
+      eq(status.screensaver.running, false, 'screensaver not running');
+      eq(fs.existsSync(mediaDir) ? fs.readdirSync(mediaDir).length : 0, 0, 'no media files saved for rejected uploads');
+
+      // Add a GIF, a PNG and a JPEG.
+      done = (await uploadViaPI(uploadGif, 'Loop Animation.gif', 'playlist')).payload;
+      eq(done.ok, true, 'playlist GIF added');
+      done = (await uploadViaPI(pngFixture, 'Blue Pattern.png', 'playlist')).payload;
+      eq(done.ok, true, 'playlist PNG added');
+      done = (await uploadViaPI(jpgFixture, 'Warm Photo.jpg', 'playlist')).payload;
+      eq(done.ok, true, 'playlist JPG added');
+      // A duplicate file is rejected by content hash.
+      done = (await uploadViaPI(pngFixture, 'Blue Pattern.png', 'playlist')).payload;
+      eq(done.ok, false, 'duplicate playlist upload rejected');
+      check(/already in the screensaver playlist/i.test(done.message || ''), 'duplicate message');
+
+      status = await currentStatus();
+      const ss = status.screensaver;
+      eq(ss.items.length, 3, 'playlist has 3 items');
+      eq(ss.items.map((i) => i.name).join('|'), 'Loop Animation.gif|Blue Pattern.png|Warm Photo.jpg', 'playlist order');
+      eq(ss.items.map((i) => i.format).join('|'), 'gif|png|jpeg', 'playlist formats');
+      eq(ss.items.map((i) => i.kind).join('|'), 'gif|image|image', 'playlist kinds');
+      eq(ss.items[0].id, gifItemId, 'GIF item id is the content hash');
+      eq(ss.items[1].id, pngItemId, 'PNG item id is the content hash');
+      eq(ss.items[2].id, jpgItemId, 'JPG item id is the content hash');
+      eq(ss.items[0].frames, 12, 'GIF item frame count');
+      eq(ss.items[0].durationMs, 1200, 'GIF item loop duration');
+      eq(ss.items[1].width + 'x' + ss.items[1].height, '96x64', 'PNG item size');
+      eq(ss.items[1].frames, 1, 'PNG item single frame');
+      eq(ss.items[1].durationMs, 0, 'PNG item zero duration');
+      eq(ss.items[2].width + 'x' + ss.items[2].height, '80x60', 'JPG item size');
+      eq(ss.intervalSec, 60, 'default screensaver interval is 1 minute');
+      eq(ss.active, false, 'screensaver off after uploads');
+      eq(status.gif.name, 'Test Clip.gif', 'main GIF stays active while adding playlist items');
+      eq(status.gif.kind, 'gif', 'main GIF kind');
+      checkPiRouting(host, PI_ACTION_RUN1, stepFrom, 'playlist uploads');
+
+      const state = JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8'));
+      eq(state.version, 2, 'state version 2');
+      eq(state.saver.running, false, 'state saver not running');
+      eq(state.saver.items.length, 3, 'state playlist count');
+      eq(state.saver.items.map((i) => i.id).join(','), [gifItemId, pngItemId, jpgItemId].join(','), 'state playlist ids');
+      eq(state.saver.items[2].width, 80, 'state item width');
+      eq(fs.readdirSync(mediaDir).sort().join(','), [
+        `${gifItemId}.gif`, `${jpgItemId}.jpg`, `${pngItemId}.png`,
+      ].sort().join(','), 'media folder holds one file per playlist item');
+      check(fs.readFileSync(path.join(mediaDir, `${pngItemId}.png`)).equals(pngFixture), 'saved PNG bytes match');
+      check(fs.readFileSync(path.join(mediaDir, `${jpgItemId}.jpg`)).equals(jpgFixture), 'saved JPG bytes match');
+      const savedSettings = host.log.slice(stepFrom).filter((m) => m.event === 'setGlobalSettings');
+      check(savedSettings.some((m) => m.payload && m.payload.saver && m.payload.saver.items && m.payload.saver.items.length === 3), 'global settings hold the playlist');
+    });
+
+    await step('Screensaver options, reorder, remove and media cleanup', async () => {
+      const stepFrom = host.log.length;
+      const mediaDir = path.join(dataDir, 'media');
+      let from = host.log.length;
+      host.sendToPlugin({ type: 'setSaverOptions', intervalSec: 45 });
+      const err = await host.waitFor(
+        (m) => m.event === 'sendToPropertyInspector' && m.payload && m.payload.type === 'error',
+        'invalid interval error', from, 3000
+      );
+      check(/30 seconds, 1 minute/.test(err.payload.message), 'invalid interval explains the choices');
+      let status = await currentStatus();
+      eq(status.screensaver.intervalSec, 60, 'invalid interval leaves 60 s');
+
+      from = host.log.length;
+      host.sendToPlugin({ type: 'setSaverOptions', intervalSec: 30 });
+      status = await host.waitForStatus((s) => s.screensaver.intervalSec === 30, 'interval 30 status', from, 3000);
+      eq(JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8')).saver.intervalSec, 30, 'state interval 30');
+      from = host.log.length;
+      host.sendToPlugin({ type: 'setSaverOptions', intervalSec: 60 });
+      status = await host.waitForStatus((s) => s.screensaver.intervalSec === 60, 'interval 60 status', from, 3000);
+      eq(status.screensaver.items.length, 3, 'changing interval keeps items');
+
+      // Reorder: move JPG up, then GIF down and back up.
+      from = host.log.length;
+      host.sendToPlugin({ type: 'moveSaverItem', id: jpgItemId, direction: 'up' });
+      await host.waitForStatus((s) => s.screensaver.items.map((i) => i.id).join(',') === [gifItemId, jpgItemId, pngItemId].join(','), 'jpg moved up', from, 3000);
+      from = host.log.length;
+      host.sendToPlugin({ type: 'moveSaverItem', id: gifItemId, direction: 'down' });
+      await host.waitForStatus((s) => s.screensaver.items.map((i) => i.id).join(',') === [jpgItemId, gifItemId, pngItemId].join(','), 'gif moved down', from, 3000);
+      from = host.log.length;
+      host.sendToPlugin({ type: 'moveSaverItem', id: gifItemId, direction: 'up' });
+      await host.waitForStatus((s) => s.screensaver.items.map((i) => i.id).join(',') === [gifItemId, jpgItemId, pngItemId].join(','), 'gif moved up', from, 3000);
+      // No-op moves and unknown ids keep the order.
+      from = host.log.length;
+      host.sendToPlugin({ type: 'moveSaverItem', id: gifItemId, direction: 'up' });
+      await host.waitForStatus((s) => s.screensaver.items[0].id === gifItemId, 'top move no-op status', from, 3000);
+      from = host.log.length;
+      host.sendToPlugin({ type: 'moveSaverItem', id: 'ffffffffffffffffffffffff', direction: 'down' });
+      await host.waitForStatus((s) => s.screensaver.items.length === 3, 'unknown move no-op status', from, 3000);
+
+      // Remove the PNG, then add it again at the end: GIF, JPG, PNG.
+      from = host.log.length;
+      host.sendToPlugin({ type: 'removeSaverItem', id: pngItemId });
+      status = await host.waitForStatus(
+        (s) => s.screensaver.items.length === 2 && s.screensaver.items[0].id === gifItemId && s.screensaver.items[1].id === jpgItemId,
+        'png removed', from, 3000
+      );
+      eq(fs.readdirSync(mediaDir).sort().join(','), [`${gifItemId}.gif`, `${jpgItemId}.jpg`].sort().join(','), 'removed PNG file is pruned from disk');
+      eq(status.gif.name, 'Test Clip.gif', 'main GIF unaffected by playlist remove');
+      check(fs.existsSync(path.join(dataDir, 'gifs', `${savedId}.gif`)), 'main GIF file untouched by media prune');
+      from = host.log.length;
+      host.sendToPlugin({ type: 'removeSaverItem', id: 'ffffffffffffffffffffffff' });
+      await host.waitForStatus((s) => s.screensaver.items.length === 2, 'unknown remove no-op status', from, 3000);
+      const readd = (await uploadViaPI(pngFixture, 'Blue Pattern.png', 'playlist')).payload;
+      eq(readd.ok, true, 'removed PNG can be added again');
+      status = await currentStatus();
+      eq(status.screensaver.items.map((i) => i.format).join(','), 'gif,jpeg,png', 're-added item goes to the end');
+      const state = JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8'));
+      eq(state.saver.items.map((i) => i.id).join(','), [gifItemId, jpgItemId, pngItemId].join(','), 'reorder and re-add persisted');
+      checkPiRouting(host, PI_ACTION_RUN1, stepFrom, 'playlist edits');
+    });
+
+    await step('Start screensaver: loops GIF, JPG and PNG, wraps, and keys paint stills', async () => {
+      const stepFrom = host.log.length;
+      host.sendToPlugin({ type: 'startScreensaver' });
+      const first = await host.waitForStatus(
+        (s) => s.screensaver.active === true && s.phase === 'ready' && s.screensaver.index === 0 &&
+          s.screensaver.currentId === gifItemId && s.gif && s.gif.kind === 'gif' && s.gif.name === 'Loop Animation.gif',
+        'screensaver item 1 ready', stepFrom, 10000
+      );
+      eq(first.screensaver.running, true, 'screensaver running');
+      eq(first.screensaver.items.length, 3, 'three playlist items');
+      eq(first.canPause, false, 'pause is disabled during the screensaver');
+      eq(first.paused, false, 'not paused during screensaver');
+      check(first.screensaver.nextChangeMs > 0, 'next change countdown is running');
+      eq(first.main.name, 'Test Clip.gif', 'main GIF remembered while screensaver plays');
+      eq(first.main.demo, false, 'main GIF is the custom GIF');
+      const state1 = JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8'));
+      eq(state1.saver.running, true, 'running flag saved to disk');
+      eq(state1.saver.intervalSec, 60, 'real interval stays 1 minute in state');
+      const batch1 = await waitUntil(() => findFullFrameBatch(host, stepFrom, 'run1'), 6000, 'screensaver GIF paint batch');
+      check(batch1.every((m) => decodeDataUrlPng(m.payload.image).width === 144), 'screensaver GIF tiles 144x144');
+      eq(new Set(batch1.map((m) => m.payload.image)).size, 15, 'screensaver GIF paints 15 distinct tiles');
+
+      // Pause is ignored while the screensaver runs.
+      const pauseFrom = host.log.length;
+      host.sendToPlugin({ type: 'togglePause' });
+      await sleep(120);
+      const afterPause = await currentStatus();
+      eq(afterPause.paused, false, 'togglePause ignored during screensaver');
+      eq(afterPause.screensaver.active, true, 'still in screensaver after pause attempt');
+
+      // Item 2: JPEG still.
+      const second = await host.waitForStatus(
+        (s) => s.screensaver.active === true && s.phase === 'ready' && s.screensaver.index === 1 &&
+          s.screensaver.currentId === jpgItemId && s.gif && s.gif.kind === 'image' && s.gif.format === 'jpeg' && s.gif.name === 'Warm Photo.jpg',
+        'screensaver item 2 ready', pauseFrom, 7000
+      );
+      eq(second.gif.frames, 1, 'JPEG is one still frame');
+      eq(second.gif.durationMs, 0, 'JPEG has no animation duration');
+      eq(second.gif.width + 'x' + second.gif.height, '80x60', 'JPEG status dimensions');
+      check(second.screensaver.nextChangeMs > 0, 'countdown resets for item 2');
+      const batch2 = await waitUntil(() => findFullFrameBatch(host, pauseFrom, 'run1'), 6000, 'screensaver JPEG paint batch');
+      eq(new Set(batch2.map((m) => m.payload.image)).size, 15, 'JPEG paints 15 distinct tiles');
+      const stillFrom = host.log.length;
+      await sleep(300);
+      eq(host.log.slice(stillFrom).filter((m) => m.event === 'setImage' && isKeyContext(m.context)).length, 0, 'still image does not animate between intervals');
+
+      // Item 3: PNG still.
+      const third = await host.waitForStatus(
+        (s) => s.screensaver.active === true && s.phase === 'ready' && s.screensaver.index === 2 &&
+          s.screensaver.currentId === pngItemId && s.gif && s.gif.kind === 'image' && s.gif.format === 'png' && s.gif.name === 'Blue Pattern.png',
+        'screensaver item 3 ready', stillFrom, 7000
+      );
+      eq(third.gif.frames, 1, 'PNG is one still frame');
+      const batch3 = await waitUntil(() => findFullFrameBatch(host, stillFrom, 'run1'), 6000, 'screensaver PNG paint batch');
+      eq(new Set(batch3.map((m) => m.payload.image)).size, 15, 'PNG paints 15 distinct tiles');
+
+      // Wrap back to item 1 and keep going.
+      const fourth = await host.waitForStatus(
+        (s) => s.screensaver.active === true && s.phase === 'ready' && s.screensaver.index === 0 &&
+          s.screensaver.currentId === gifItemId && s.gif && s.gif.kind === 'gif',
+        'screensaver wrapped to item 1', stillFrom, 8000
+      );
+      eq(fourth.screensaver.running, true, 'still running after wrap');
+      checkPiRouting(host, PI_ACTION_RUN1, stepFrom, 'screensaver loop');
+    });
+
+    await step('Pressing any deck key stops the screensaver and returns to the main GIF', async () => {
+      const from = host.log.length;
+      host.send({
+        event: 'keyUp', action: TILE_UUID, context: 'run1-key-3-2',
+        payload: { settings: {}, coordinates: { column: 3, row: 2 } },
+      });
+      const status = await host.waitForStatus(
+        (s) => s.screensaver.active === false && s.phase === 'ready' && s.gif && s.gif.name === 'Test Clip.gif' && s.gif.kind === 'gif',
+        'main GIF restored after wake', from, 10000
+      );
+      eq(status.gif.demo, false, 'custom main GIF restored');
+      eq(status.gif.frames, 12, 'main GIF frames');
+      eq(status.screensaver.running, false, 'screensaver stopped and saved off');
+      eq(status.screensaver.items.length, 3, 'playlist kept after wake');
+      eq(status.screensaver.index, -1, 'no active playlist index when off');
+      eq(status.screensaver.nextChangeMs, 0, 'countdown cleared');
+      eq(status.paused, false, 'not paused after wake');
+      eq(status.canPause, true, 'pause is available again');
+      const state = JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8'));
+      eq(state.saver.running, false, 'wake persisted running=false');
+      eq(state.saver.items.length, 3, 'wake keeps playlist on disk');
+      const wakeBatch = await waitUntil(() => findFullFrameBatch(host, from, 'run1'), 6000, 'main GIF repaint after wake');
+      eq(new Set(wakeBatch.map((m) => m.payload.image)).size, 15, 'main GIF repaints 15 distinct tiles');
+      // Wait longer than the test interval: the screensaver must not restart by itself.
+      await sleep(SAVER_TEST_MS + 300);
+      const after = await currentStatus();
+      eq(after.screensaver.active, false, 'screensaver stays off after wake');
+      eq(after.screensaver.running, false, 'screensaver does not auto-resume');
+      eq(after.gif.name, 'Test Clip.gif', 'main GIF stays active');
+      // Normal key behavior is back: a press pauses, the next press resumes.
+      let pressFrom = host.log.length;
+      host.send({ event: 'keyUp', action: TILE_UUID, context: 'run1-key-3-2', payload: {} });
+      const paused = await host.waitForStatus((s) => s.paused === true, 'pause after screensaver', pressFrom, 3000);
+      eq(paused.screensaver.active, false, 'pause does not start the screensaver');
+      pressFrom = host.log.length;
+      host.send({ event: 'keyUp', action: TILE_UUID, context: 'run1-key-3-2', payload: {} });
+      await host.waitForStatus((s) => s.paused === false, 'resume after screensaver', pressFrom, 3000);
+    });
+
+    await step('Edit the playlist while the screensaver runs; Stop returns to the main GIF', async () => {
+      const mediaDir = path.join(dataDir, 'media');
+      let from = host.log.length;
+      host.sendToPlugin({ type: 'startScreensaver' });
+      let status = await host.waitForStatus(
+        (s) => s.screensaver.active === true && s.phase === 'ready' && s.screensaver.index === 0 &&
+          s.screensaver.currentId === gifItemId && s.screensaver.items.length === 3,
+        'screensaver restarted', from, 10000
+      );
+      // Remove the item that is on screen: the next item takes its place.
+      from = host.log.length;
+      host.sendToPlugin({ type: 'removeSaverItem', id: gifItemId });
+      status = await host.waitForStatus(
+        (s) => s.screensaver.active === true && s.phase === 'ready' && s.screensaver.items.length === 2 &&
+          s.screensaver.index === 0 && s.screensaver.currentId === jpgItemId && s.gif && s.gif.name === 'Warm Photo.jpg',
+        'next item after removing the current one', from, 10000
+      );
+      eq(status.screensaver.running, true, 'still running after removing the current item');
+      eq(status.screensaver.items.map((i) => i.id).join(','), [jpgItemId, pngItemId].join(','), 'remaining playlist order');
+      eq(fs.readdirSync(mediaDir).sort().join(','), [`${jpgItemId}.jpg`, `${pngItemId}.png`].sort().join(','), 'removed GIF is pruned from media folder only');
+      check(fs.existsSync(path.join(dataDir, 'gifs', `${savedId}.gif`)), 'main GIF file stays after playlist prune');
+
+      // Move the other item up: the current item stays on screen but changes index.
+      from = host.log.length;
+      host.sendToPlugin({ type: 'moveSaverItem', id: pngItemId, direction: 'up' });
+      status = await host.waitForStatus(
+        (s) => s.screensaver.items.map((i) => i.id).join(',') === [pngItemId, jpgItemId].join(',') &&
+          s.screensaver.currentId === jpgItemId && s.screensaver.index === 1 && s.screensaver.active === true,
+        'current item keeps playing after move', from, 3000
+      );
+      check(status.screensaver.nextChangeMs > 0, 'countdown continues after move');
+      from = host.log.length;
+      host.sendToPlugin({ type: 'moveSaverItem', id: pngItemId, direction: 'down' });
+      status = await host.waitForStatus(
+        (s) => s.screensaver.items.map((i) => i.id).join(',') === [jpgItemId, pngItemId].join(',') &&
+          s.screensaver.currentId === jpgItemId && s.screensaver.index === 0,
+        'order restored while current item plays', from, 3000
+      );
+
+      // The timer keeps looping after the edits: next item, then wrap.
+      const loopFrom = host.log.length;
+      await host.waitForStatus(
+        (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.index === 1 &&
+          s.screensaver.currentId === pngItemId && s.gif && s.gif.format === 'png',
+        'advance after edits', loopFrom, 7000
+      );
+      await host.waitForStatus(
+        (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.index === 0 &&
+          s.screensaver.currentId === jpgItemId && s.gif && s.gif.format === 'jpeg',
+        'wrap after edits', loopFrom, 8000
+      );
+
+      // Stop button.
+      from = host.log.length;
+      host.sendToPlugin({ type: 'stopScreensaver' });
+      status = await host.waitForStatus(
+        (s) => s.phase === 'ready' && s.screensaver.active === false && s.screensaver.items.length === 2 &&
+          s.gif && s.gif.name === 'Test Clip.gif' && s.gif.kind === 'gif',
+        'stopped screensaver status', from, 10000
+      );
+      eq(status.screensaver.running, false, 'stop saves running=false');
+      eq(status.paused, false, 'main GIF not paused after stop');
+      const state = JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8'));
+      eq(state.saver.running, false, 'stop persisted');
+      eq(state.saver.items.length, 2, 'playlist kept after stop');
+      await sleep(SAVER_TEST_MS + 300);
+      const stillOff = await currentStatus();
+      eq(stillOff.screensaver.active, false, 'screensaver stays off after stop');
+      eq(stillOff.gif.name, 'Test Clip.gif', 'main stays after stop');
+
+      // Start again so the restart test can check that a running screensaver resumes.
+      from = host.log.length;
+      host.sendToPlugin({ type: 'startScreensaver' });
+      await host.waitForStatus(
+        (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.running === true &&
+          s.screensaver.currentId === jpgItemId && s.screensaver.items.length === 2,
+        'screensaver ready for restart', from, 10000
+      );
+    });
+
+    await step('Restart restores saved state and resumes the running screensaver', async () => {
+      const preRestartState = JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8'));
+      eq(preRestartState.saver.running, true, 'state before restart has saver running');
       host.closePi(PI_ACTION_RUN1);
       await sleep(40);
       await stopChild(child);
       const restartFrom = host.log.length;
-      child = spawnPlugin({ pluginDir, dataDir, tmpRoot, host });
+      child = spawnPlugin({ pluginDir, dataDir, tmpRoot, host, saverMs: SAVER_TEST_MS });
       await host.waitFor((m) => m.event === 'registerPlugin' && m.uuid === PLUGIN_UUID, 'registerPlugin after restart', restartFrom, 8000);
       await host.waitFor((m) => m.event === 'getGlobalSettings', 'getGlobalSettings after restart', restartFrom, 3000);
       host.sendGlobalSettings({});
@@ -1027,21 +1644,27 @@ async function main() {
       eq(pushed.context, PI_ACTION_RUN2, 'restarted panel gets replies on its own action context');
       host.sendToPlugin({ type: 'getStatus' });
       const status = await host.waitForStatus(
-        (s) => s.phase === 'ready' && s.gif && s.gif.demo === false && s.gif.name === 'Test Clip.gif' && s.gif.frames === 12,
-        'restored GIF status', restartFrom, 40000
+        (s) => s.phase === 'ready' && s.screensaver && s.screensaver.active === true && s.screensaver.running === true &&
+          s.screensaver.items.length === 2 && s.screensaver.index === 0 && s.screensaver.currentId === jpgItemId &&
+          s.gif && s.gif.kind === 'image' && s.gif.format === 'jpeg' && s.gif.name === 'Warm Photo.jpg',
+        'resumed screensaver status', restartFrom, 40000
       );
       checkPiRouting(host, PI_ACTION_RUN2, appearFrom, 'restarted panel');
+      eq(status.screensaver.items.map((i) => i.name).join('|'), 'Warm Photo.jpg|Blue Pattern.png', 'restored playlist names');
+      eq(status.gif.width + 'x' + status.gif.height, '80x60', 'resumed image size');
+      eq(status.main.name, 'Test Clip.gif', 'saved main GIF remembered while resuming');
+      eq(status.main.demo, false, 'main GIF is custom after restart');
       eq(status.options.fit, 'fill', 'restored fit');
       eq(status.options.gaps, true, 'restored gaps');
       eq(status.options.speed, 1, 'restored speed');
       check(
-        host.log.slice(restartFrom).some((m) => m.event === 'setGlobalSettings' && m.payload && m.payload.gifId === savedId),
+        host.log.slice(restartFrom).some((m) => m.event === 'setGlobalSettings' && m.payload && m.payload.gifId === savedId && m.payload.saver && m.payload.saver.running === true),
         'disk state is pushed back into global settings'
       );
 
       const from = host.log.length;
       appearRun(host, 'run2', infoContexts);
-      const full = await host.waitForStatus((s) => s.coverage.used === 15 && s.gif && !s.gif.demo, 'coverage after restart', from, 8000);
+      const full = await host.waitForStatus((s) => s.coverage.used === 15 && s.screensaver && s.screensaver.active === true, 'coverage after restart', from, 8000);
       eq(full.coverage.missing.length, 0, 'coverage complete after restart');
       const batch = await waitUntil(() => findFullFrameBatch(host, from, 'run2'), 6000, '15-key batch after restart');
       const images = batch.map((m) => m.payload.image);
@@ -1055,7 +1678,76 @@ async function main() {
       }
     });
 
-    await step('Use demo switches back, removes the saved GIF, and is idempotent', async () => {
+    await step('Removing the last playlist item stops the screensaver; main upload stops it too', async () => {
+      const mediaDir = path.join(dataDir, 'media');
+      // Remove the current image: the PNG is next.
+      let from = host.log.length;
+      host.sendToPlugin({ type: 'removeSaverItem', id: jpgItemId });
+      let status = await host.waitForStatus(
+        (s) => s.screensaver.active === true && s.phase === 'ready' && s.screensaver.items.length === 1 &&
+          s.screensaver.index === 0 && s.screensaver.currentId === pngItemId && s.gif && s.gif.name === 'Blue Pattern.png',
+        'PNG remains after removing JPEG', from, 10000
+      );
+      eq(status.screensaver.running, true, 'still running with one item');
+      // Remove the last item: screensaver stops and the main GIF returns.
+      from = host.log.length;
+      host.sendToPlugin({ type: 'removeSaverItem', id: pngItemId });
+      status = await host.waitForStatus(
+        (s) => s.screensaver.active === false && s.phase === 'ready' && s.screensaver.items.length === 0 &&
+          s.gif && s.gif.name === 'Test Clip.gif' && s.gif.kind === 'gif',
+        'empty playlist stops screensaver', from, 10000
+      );
+      eq(status.screensaver.running, false, 'empty playlist saves running=false');
+      eq(status.screensaver.index, -1, 'no playlist index when empty');
+      check(fs.existsSync(path.join(dataDir, 'gifs', `${savedId}.gif`)), 'main GIF kept after empty playlist');
+      eq(fs.readdirSync(mediaDir).length, 0, 'media folder empty after removing all items');
+      const state = JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8'));
+      eq(state.saver.running, false, 'empty playlist persisted');
+      eq(state.saver.items.length, 0, 'empty playlist items persisted');
+      await sleep(SAVER_TEST_MS + 300);
+      const stillOff = await currentStatus();
+      eq(stillOff.screensaver.active, false, 'screensaver stays off with an empty playlist');
+
+      // Add one image, start the screensaver, then upload a main GIF: the saver stops.
+      let done = (await uploadViaPI(pngFixture, 'Blue Pattern.png', 'playlist')).payload;
+      eq(done.ok, true, 'image added back');
+      from = host.log.length;
+      host.sendToPlugin({ type: 'startScreensaver' });
+      await host.waitForStatus(
+        (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.index === 0 &&
+          s.screensaver.currentId === pngItemId && s.gif && s.gif.format === 'png',
+        'single-item screensaver ready', from, 10000
+      );
+      from = host.log.length;
+      done = (await uploadViaPI(uploadGif, 'Test Clip.gif', 'main')).payload;
+      eq(done.ok, true, 'main GIF upload while screensaver runs');
+      status = await host.waitForStatus(
+        (s) => s.phase === 'ready' && s.screensaver.active === false && s.screensaver.items.length === 1 &&
+          s.gif && s.gif.demo === false && s.gif.name === 'Test Clip.gif' && s.gif.frames === 12,
+        'main upload stops screensaver', from, 40000
+      );
+      eq(status.screensaver.running, false, 'main upload saves running=false');
+      eq(status.gif.kind, 'gif', 'uploaded main is a GIF');
+      const afterUpload = JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8'));
+      eq(afterUpload.saver.running, false, 'state running=false after main upload');
+      eq(afterUpload.saver.items.length, 1, 'playlist kept after main upload');
+      check(fs.existsSync(path.join(mediaDir, `${pngItemId}.png`)), 'playlist image kept after main upload');
+      eq(fs.readdirSync(path.join(dataDir, 'gifs')).join(','), `${savedId}.gif`, 'main GIF folder has only the active GIF');
+      await sleep(SAVER_TEST_MS + 300);
+      const stillMain = await currentStatus();
+      eq(stillMain.screensaver.active, false, 'main GIF keeps playing while screensaver stays off');
+
+      // Start the screensaver again for the demo-switch step.
+      from = host.log.length;
+      host.sendToPlugin({ type: 'startScreensaver' });
+      await host.waitForStatus(
+        (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.running === true &&
+          s.screensaver.currentId === pngItemId,
+        'screensaver ready for demo switch', from, 10000
+      );
+    });
+
+    await step('Use demo stops the screensaver, switches to demo, removes the saved GIF, and is idempotent', async () => {
       const stepFrom = host.log.length;
       let from = host.log.length;
       host.sendToPlugin({ type: 'useDemo' });
@@ -1065,14 +1757,19 @@ async function main() {
       );
       eq(done.payload.ok, true, 'demoDone ok');
       const status = await host.waitForStatus(
-        (s) => s.phase === 'ready' && s.gif && s.gif.demo === true && s.gif.frames === 48 && s.options.fit === 'fill' && s.options.gaps === true,
+        (s) => s.phase === 'ready' && s.gif && s.gif.demo === true && s.gif.frames === 48 && s.options.fit === 'fill' && s.options.gaps === true &&
+          s.screensaver && s.screensaver.active === false && s.screensaver.running === false && s.screensaver.items.length === 1,
         'demo status after switch', from, 40000
       );
       eq(status.gif.name, 'Demo animation', 'demo name');
       eq(status.paused, false, 'not paused after demo switch');
+      eq(status.screensaver.items[0].id, pngItemId, 'demo switch keeps the playlist item');
       eq(fs.readdirSync(path.join(dataDir, 'gifs')).length, 0, 'saved GIF pruned after switching to demo');
+      check(fs.existsSync(path.join(dataDir, 'media', `${pngItemId}.png`)), 'playlist image kept after demo switch');
       const state = JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8'));
       eq(state.gifId, '', 'state cleared to demo');
+      eq(state.saver.running, false, 'demo switch saves saver running=false');
+      eq(state.saver.items.length, 1, 'demo switch keeps playlist in state');
 
       const batch = await waitUntil(() => findFullFrameBatch(host, from, 'run2'), 5000, 'demo repaint batch');
       eq(new Set(batch.map((m) => m.payload.image)).size, 15, 'demo repaints 15 distinct tiles');
@@ -1121,6 +1818,9 @@ async function main() {
       eq(pushed.payload.uploadBusy, false, 'panel unlocked after the abandoned upload');
       eq(pushed.payload.coverage.used, 15, 'coverage kept after reopening the panel');
       eq(pushed.payload.gif.demo, true, 'demo still active after reopening the panel');
+      eq(pushed.payload.screensaver.active, false, 'screensaver still off after reopening the panel');
+      eq(pushed.payload.screensaver.items.length, 1, 'playlist kept after reopening the panel');
+      eq(pushed.payload.screensaver.items[0].id, pngItemId, 'playlist item kept after reopening the panel');
 
       from = host.log.length;
       host.sendToPlugin({ type: 'getStatus' });
@@ -1145,8 +1845,130 @@ async function main() {
       check(!/Unhandled rejection/.test(logText), 'log has no unhandled rejections');
       check(/Ready: Demo animation/.test(logText), 'log shows demo prepared');
       check(/Uploaded GIF: Test Clip\.gif/.test(logText), 'log shows uploaded GIF');
+      check(/Added to screensaver playlist: Loop Animation\.gif/.test(logText), 'log shows playlist GIF upload');
+      check(/Added to screensaver playlist: Blue Pattern\.png/.test(logText), 'log shows playlist image upload');
+      check(/Ready: Screensaver 1\/3: Loop Animation\.gif \(GIF 200x112, 12 frames/.test(logText), 'log shows screensaver GIF ready');
+      check(/Ready: Screensaver 2\/3: Warm Photo\.jpg \(image 80x60, 1 frame/.test(logText), 'log shows screensaver still image ready');
+      check(/saved state: screensaver \(2 playlist items\)/.test(logText), 'log shows resumed screensaver on restart');
+      check(/Ready: Screensaver 1\/2: Warm Photo\.jpg \(image 80x60, 1 frame/.test(logText), 'log shows restored screensaver item after restart');
       eq(host.protocolError, null, 'no WebSocket protocol errors during the run');
       eq(host.piRoutingErrors.length, 0, 'no misrouted PI messages in the whole run');
+    });
+
+    await step('Version 1 state migrates; a full 200-item playlist rejects new items', async () => {
+      const legacyDir = path.join(tmpRoot, 'legacyData');
+      const legacyGifs = path.join(legacyDir, 'gifs');
+      fs.mkdirSync(legacyGifs, { recursive: true });
+      fs.writeFileSync(path.join(legacyGifs, `${savedId}.gif`), uploadGif);
+      const legacyState = {
+        version: 1,
+        gifId: savedId,
+        gifName: 'Legacy Clip.gif',
+        gifSize: uploadGif.length,
+        options: { fit: 'fit', gaps: false, speed: 1.5 },
+      };
+      fs.writeFileSync(path.join(legacyDir, 'state.json'), JSON.stringify(legacyState));
+      const legacyHost = new MockHost();
+      await legacyHost.start();
+      try {
+        const from = legacyHost.log.length;
+        let legacyChild = spawnPlugin({ pluginDir, dataDir: legacyDir, tmpRoot, host: legacyHost, saverMs: SAVER_TEST_MS });
+        try {
+          await legacyHost.waitFor((m) => m.event === 'registerPlugin' && m.uuid === PLUGIN_UUID, 'registerPlugin legacy', from, 8000);
+          await legacyHost.waitFor((m) => m.event === 'getGlobalSettings', 'getGlobalSettings legacy', from, 3000);
+          legacyHost.sendGlobalSettings(legacyState);
+          const appearFrom = legacyHost.log.length;
+          legacyHost.openPi('pi-legacy-1');
+          legacyHost.sendToPlugin({ type: 'getStatus' });
+          const status = await legacyHost.waitForStatus(
+            (s) => s.phase === 'ready' && s.gif && s.gif.name === 'Legacy Clip.gif' && s.options.fit === 'fit' && s.options.gaps === false && s.options.speed === 1.5,
+            'legacy GIF restored', appearFrom, 10000
+          );
+          eq(status.version, '1.1.0', 'legacy status version');
+          eq(status.gif.demo, false, 'legacy GIF kept');
+          eq(status.gif.frames, 12, 'legacy GIF frames');
+          eq(status.gif.durationMs, 12 * Math.max(33, Math.round(100 / 1.5)), 'legacy speed applied');
+          eq(status.screensaver.active, false, 'legacy saver off');
+          eq(status.screensaver.items.length, 0, 'legacy playlist empty');
+          eq(status.screensaver.intervalSec, 60, 'legacy saver default interval');
+          checkPiRouting(legacyHost, 'pi-legacy-1', appearFrom, 'legacy panel');
+          check(
+            legacyHost.log.slice(from).some((m) => m.event === 'setGlobalSettings' && m.payload && m.payload.version === 2 &&
+              m.payload.gifId === savedId && m.payload.saver && Array.isArray(m.payload.saver.items)),
+            'version 1 global settings upgraded to version 2'
+          );
+          const disk = JSON.parse(fs.readFileSync(path.join(legacyDir, 'state.json'), 'utf8'));
+          eq(disk.version, 2, 'legacy state.json upgraded to version 2');
+          eq(disk.gifId, savedId, 'legacy state gifId kept');
+          eq(disk.options.speed, 1.5, 'legacy state speed kept');
+          eq(disk.options.fit, 'fit', 'legacy state fit kept');
+          eq(disk.saver.items.length, 0, 'legacy state playlist empty');
+          eq(fs.readdirSync(path.join(legacyDir, 'gifs')).join(','), `${savedId}.gif`, 'legacy GIF file kept');
+        } finally {
+          try { legacyHost.closePi('pi-legacy-1'); } catch (_) { /* ignore */ }
+          await stopChild(legacyChild);
+        }
+
+        // Fill the playlist to the 200-item cap, restart, then try to add one more.
+        const mediaDir = path.join(legacyDir, 'media');
+        fs.mkdirSync(mediaDir, { recursive: true });
+        const items = [];
+        for (let i = 0; i < 200; i++) {
+          const id = crypto.createHash('sha256').update('cap-item-' + i).digest('hex').slice(0, 24);
+          const buf = Buffer.concat([pngFixture, Buffer.from('cap-' + i)]);
+          fs.writeFileSync(path.join(mediaDir, `${id}.png`), buf);
+          items.push({
+            id, name: 'Cap ' + i + '.png', kind: 'image', format: 'png', size: buf.length,
+            width: 96, height: 64, frames: 1, durationMs: 0,
+          });
+        }
+        const fullState = {
+          version: 2, gifId: savedId, gifName: 'Legacy Clip.gif', gifSize: uploadGif.length,
+          options: { fit: 'fit', gaps: false, speed: 1.5 },
+          saver: { running: false, intervalSec: 60, items },
+        };
+        fs.writeFileSync(path.join(legacyDir, 'state.json'), JSON.stringify(fullState));
+        const capFrom = legacyHost.log.length;
+        legacyChild = spawnPlugin({ pluginDir, dataDir: legacyDir, tmpRoot, host: legacyHost, saverMs: SAVER_TEST_MS });
+        try {
+          await legacyHost.waitFor((m) => m.event === 'registerPlugin' && m.uuid === PLUGIN_UUID, 'registerPlugin cap', capFrom, 8000);
+          await legacyHost.waitFor((m) => m.event === 'getGlobalSettings', 'getGlobalSettings cap', capFrom, 3000);
+          legacyHost.sendGlobalSettings(fullState);
+          const capPiFrom = legacyHost.log.length;
+          legacyHost.openPi('pi-cap');
+          legacyHost.sendToPlugin({ type: 'getStatus' });
+          const status = await legacyHost.waitForStatus(
+            (s) => s.phase === 'ready' && s.screensaver && s.screensaver.items.length === 200 && s.gif && s.gif.name === 'Legacy Clip.gif',
+            'full playlist status', capPiFrom, 10000
+          );
+          eq(status.screensaver.maxItems, 200, 'cap reported as 200');
+          eq(status.screensaver.items[199].name, 'Cap 199.png', 'last playlist item present');
+          eq(status.screensaver.running, false, 'full playlist not running');
+          eq(fs.readdirSync(mediaDir).length, 200, 'all 200 playlist files kept');
+          const errFrom = legacyHost.log.length;
+          legacyHost.sendToPlugin({ type: 'uploadStart', uploadId: 'cap-over', name: 'One Too Many.png', size: pngFixture.length, target: 'playlist' });
+          const err = await legacyHost.waitFor(
+            (m) => m.event === 'sendToPropertyInspector' && m.payload && m.payload.type === 'error',
+            'playlist full error', errFrom, 3000
+          );
+          check(/playlist is full \(200 items\)/i.test(err.payload.message), 'playlist cap error message');
+          // A main GIF upload is still accepted while the playlist is full.
+          const mainFrom = legacyHost.log.length;
+          legacyHost.sendToPlugin({ type: 'uploadStart', uploadId: 'cap-main', name: 'Still Allowed.gif', size: uploadGif.length });
+          const ready = await legacyHost.waitFor(
+            (m) => m.event === 'sendToPropertyInspector' && m.payload && m.payload.type === 'uploadReady' && m.payload.uploadId === 'cap-main',
+            'main upload allowed at cap', mainFrom, 3000
+          );
+          eq(ready.payload.target, 'main', 'main upload target');
+          checkPiRouting(legacyHost, 'pi-cap', capPiFrom, 'cap panel');
+          legacyHost.closePi('pi-cap');
+          eq(legacyHost.protocolError, null, 'no protocol errors in the migration host');
+        } finally {
+          await stopChild(legacyChild);
+        }
+      } finally {
+        await legacyHost.stop();
+      }
     });
   } catch (err) {
     console.error('\nFAILED: ' + (err && err.message ? err.message : err));
