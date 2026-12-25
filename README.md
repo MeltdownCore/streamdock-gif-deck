@@ -14,7 +14,7 @@ The preview above is built from the plugin's own rendered tiles for the bundled 
 - **Key-gap aware**: the picture is laid out on a virtual 5 × 3 panel that matches the CN001 key pitch, so lines and circles continue across the gaps between keys.
 - **Control panel**: choose a GIF, see its metadata, pause/resume, change speed, fit mode and gap matching. Pressing any GIF key also pauses or resumes playback.
 - **Remembers everything**: the latest GIF and settings survive app and PC restarts. A bundled demo animation plays right after install.
-- **Included scene**: `GIF Deck.streamDockProfile` assigns the action to all 15 keys. Importing it was not exercised in the live app for this release; see *Verification status*.
+- **Included scene**: the scene file (`release/GIF Deck.streamDockProfile`, release download `GIF-Deck.streamDockProfile`) assigns the action to all 15 keys. Importing it was not exercised in the live app for this release; see *Verification status*.
 
 ## Requirements
 
@@ -49,7 +49,7 @@ macOS: double-click `install-mac.command` (installs to `~/Library/Application Su
 
 **Fast way — import the bundled scene (not exercised in the live app here):**
 
-1. In Stream Controller open **Settings → Scenes**, choose **Import Scene**, and pick `GIF Deck.streamDockProfile` from the release download or this repository (`release/GIF Deck.streamDockProfile`; it is also inside the installed plugin at `extras/GIF Deck.streamDockProfile`).
+1. In Stream Controller open **Settings → Scenes**, choose **Import Scene**, and pick the scene file: `GIF-Deck.streamDockProfile` from the release download, `release/GIF Deck.streamDockProfile` from this repository, or `extras/GIF Deck.streamDockProfile` inside the installed plugin. These are the same scene; GitHub replaces the space in the release asset name with a hyphen.
 2. Switch to the imported **GIF Deck** scene. The scene file assigns **Full Deck GIF** to all 15 keys (`0,0`…`4,2`) and contains no info-screen widgets or other actions.
 3. This import path was not run inside the live app for this release. If the scene does not import as expected, use the manual way below.
 
