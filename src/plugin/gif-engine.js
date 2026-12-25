@@ -329,21 +329,42 @@ function renderTile(rgba, srcW, xMap, yMap, size, out) {
   }
 }
 
-/** Render and PNG-encode all key tiles for one composited RGBA frame. */
-function tileRgbaFrame(rgba, srcW, sampler, panel) {
+/**
+ * Render and PNG-encode all key tiles for one composited RGBA frame.
+ * With buildOptions.panelImage, also return one full-panel PNG that holds all
+ * tiles at their real positions (black gaps). The screen saver sends it with
+ * setBackground so one action key can fill the whole deck.
+ */
+function tileRgbaFrame(rgba, srcW, sampler, panel, buildOptions) {
   const tileCount = panel.tiles.length;
   const tiles = new Array(tileCount);
+  const wantPanel = !!(buildOptions && buildOptions.panelImage);
+  const panelRgb = wantPanel ? new Uint8Array(panel.panelW * panel.panelH * 3) : null;
   let bytes = 0;
   for (let t = 0; t < tileCount; t++) {
     const tile = panel.tiles[t];
     const rgb = new Uint8Array(tile.size * tile.size * 3);
     renderTile(rgba, srcW, sampler.cols[tile.col], sampler.rows[tile.row], tile.size, rgb);
+    if (panelRgb) {
+      const rowBytes = tile.size * 3;
+      for (let py = 0; py < tile.size; py++) {
+        const dst = ((tile.y + py) * panel.panelW + tile.x) * 3;
+        const src = py * rowBytes;
+        panelRgb.set(rgb.subarray(src, src + rowBytes), dst);
+      }
+    }
     const png = encodePngRgb(tile.size, tile.size, rgb, 6);
     const url = 'data:image/png;base64,' + png.toString('base64');
     bytes += url.length;
     tiles[t] = url;
   }
-  return { tiles, bytes };
+  let panelImage = '';
+  if (panelRgb) {
+    const png = encodePngRgb(panel.panelW, panel.panelH, panelRgb, 1);
+    panelImage = 'data:image/png;base64,' + png.toString('base64');
+    bytes += panelImage.length;
+  }
+  return { tiles, bytes, panelImage };
 }
 
 /**
@@ -353,8 +374,9 @@ function tileRgbaFrame(rgba, srcW, sampler, panel) {
  * @param {object} rawOptions { fit, gaps, speed }
  * @param {object} layout { cols, rows, tileSize }
  * @param {object} hooks { onProgress(fraction), isCancelled() }
+ * @param {object} [buildOptions] { panelImage } adds one full-panel PNG per frame
  */
-async function buildFrames(buffer, rawOptions, layout, hooks) {
+async function buildFrames(buffer, rawOptions, layout, hooks, buildOptions) {
   const options = normalizeOptions(rawOptions);
   const inspect = inspectGif(buffer);
   const { reader, width, height, frameCount } = inspect;
@@ -374,7 +396,7 @@ async function buildFrames(buffer, rawOptions, layout, hooks) {
   for await (const composite of iterateCompositeFrames(reader, width, height, hooks)) {
     const { canvas, index, baseDelayMs } = composite;
     const delayMs = speedDelay(baseDelayMs, options.speed);
-    const { tiles, bytes } = tileRgbaFrame(canvas, width, sampler, panel);
+    const { tiles, bytes, panelImage } = tileRgbaFrame(canvas, width, sampler, panel, buildOptions);
     cacheBytes += bytes;
     if (cacheBytes > LIMITS.maxCacheBytes) {
       throw new GifError(
@@ -383,7 +405,9 @@ async function buildFrames(buffer, rawOptions, layout, hooks) {
       );
     }
 
-    frames.push({ tiles, delayMs, baseDelayMs });
+    const frame = { tiles, delayMs, baseDelayMs };
+    if (panelImage) frame.panelImage = panelImage;
+    frames.push(frame);
     durationMs += delayMs;
     processed = index + 1;
     if (hooks && hooks.onProgress) hooks.onProgress(processed / frameCount);

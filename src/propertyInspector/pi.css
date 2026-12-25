@@ -260,6 +260,12 @@ select:disabled, .btn:disabled { opacity: 0.5; cursor: default; }
 .saver-toggle[aria-pressed="true"] {
   background: linear-gradient(180deg, #4c3f9e, #3c3380); border-color: #8174e8; color: #ffffff;
 }
+.saver-auto {
+  margin: 0 0 10px; padding: 9px 10px 10px; border-radius: 10px;
+  border: 1px solid var(--line-soft); background: #0c1524;
+}
+.saver-auto .check { margin-top: 0; }
+.saver-auto .field { margin: 9px 0 0; }
 .file-btn.secondary {
   margin-top: 0; background: linear-gradient(180deg, #1f2d45, #172338);
   border: 1px solid #3a5070; box-shadow: none; color: #e9f1ff;

@@ -494,6 +494,20 @@ async function testGifEngine() {
     check(png.width === 96 && png.height === 96, 'tile PNG is 96x96');
   }
   eq(new Set(built.frames[0].tiles).size, 1, 'solid color GIF yields identical tiles');
+  check(!built.frames[0].panelImage, 'normal builds skip the full-panel image');
+
+  // Optional full-panel image for the host background layer.
+  const withPanel = await buildFrames(solidGif, { fit: 'fill', gaps: true, speed: 1 }, { cols: 5, rows: 3, tileSize: 96 }, {}, { panelImage: true });
+  const panelImage = withPanel.frames[0].panelImage;
+  check(typeof panelImage === 'string' && panelImage.startsWith('data:image/png;base64,'), 'panel image is a PNG data URL');
+  const panelPng = decodeDataUrlPng(panelImage);
+  eq(panelPng.width, withPanel.panel.panelW, 'panel image width matches the panel');
+  eq(panelPng.height, withPanel.panel.panelH, 'panel image height matches the panel');
+  const panelRgb = decodePngRgb(panelPng.buf);
+  const panelPx = (x, y) => [panelRgb[(y * panelPng.width + x) * 3], panelRgb[(y * panelPng.width + x) * 3 + 1], panelRgb[(y * panelPng.width + x) * 3 + 2]].join(',');
+  eq(panelPx(5, 5), '255,0,0', 'panel image holds the tile picture at the top-left');
+  eq(panelPx(96 + 16, 16), '0,0,0', 'panel image keeps the key gaps black');
+  check(withPanel.cacheBytes > built.cacheBytes, 'panel image is counted in the cache size');
 
   // Cancellation stops a build.
   threw = false;
@@ -599,6 +613,12 @@ async function testImageEngine() {
   eq(new Set(still.frames[0].tiles).size, 1, 'solid image yields identical tiles');
   const rgb = decodePngRgb(tilePng.buf);
   eq(Array.from(rgb.subarray(0, 3)).join(','), '255,0,0', 'still tile pixel is red');
+  check(!still.frames[0].panelImage, 'normal still builds skip the full-panel image');
+  const stillBg = buildStillFrames(red, { fit: 'fill', gaps: true, speed: 1 }, { cols: 5, rows: 3, tileSize: 48 }, { panelImage: true });
+  const stillPanel = decodeDataUrlPng(stillBg.frames[0].panelImage);
+  eq(stillPanel.width, stillBg.panel.panelW, 'still panel image width matches the panel');
+  eq(stillPanel.height, stillBg.panel.panelH, 'still panel image height matches the panel');
+  check(stillBg.cacheBytes > still.cacheBytes, 'still panel image is counted in the cache size');
 
   // Fit mode adds black bars around a wide image.
   const wideData = Buffer.alloc(8 * 2 * 4, 255);
@@ -640,7 +660,7 @@ async function testPiClientErrors() {
       },
       setAttribute(name, value) { this['attr_' + name] = String(value); },
       getAttribute(name) { return this['attr_' + name]; },
-      addEventListener() {},
+      addEventListener(type, fn) { (this._listeners || (this._listeners = {}))[type] = fn; },
       appendChild() {},
       querySelectorAll() { return []; },
     };
@@ -707,6 +727,43 @@ async function testPiClientErrors() {
     dispatchPluginPayload({ type: 'uploadDone', uploadId: 'u5', ok: true });
     try { await p; out.ok5 = 'resolved'; } catch (err) { out.ok5 = err.message; }
     out.pendingAfterDone = pendingWait === null;
+    // 7. Auto-start controls and stop hints.
+    initElements(); bindControls();
+    const oneItem = [{ id: 'a', name: 'One.png', kind: 'image', format: 'png', width: 96, height: 64, frames: 1, durationMs: 0 }];
+    const base = {
+      phase: 'ready', version: '1.2.0', paused: false, canPause: true, error: '', note: '', uploadBusy: false,
+      coverage: { cols: 5, rows: 3, total: 15, used: 15, keys: [], missing: [] },
+      gif: { name: 'Demo animation', demo: true, kind: 'gif', width: 400, height: 224, frames: 48, durationMs: 3200, bytes: 0 },
+      options: { speed: 1, fit: 'fill', gaps: true },
+      screensaver: {
+        active: false, running: false, items: oneItem, intervalSec: 60, autoStart: true, autoStartBlocked: false,
+        idleMinutes: 2, idleArmed: true, idleRemainingMs: 65000, pressCount: 0, maxItems: 200, index: -1, nextChangeMs: 0,
+      },
+    };
+    applyStatus(base);
+    out.autoChecked = els.saverAutoStart.checked;
+    out.autoDisabled = els.saverAutoStart.disabled;
+    out.idleValue = els.saverIdle.value;
+    out.idleDisabled = els.saverIdle.disabled;
+    out.subIdle = els.saverStatusSub.textContent;
+    window.__sent = [];
+    els.saverIdle.value = '4';
+    if (els.saverIdle._listeners && els.saverIdle._listeners.change) els.saverIdle._listeners.change();
+    out.idleSent = window.__sent.length ? window.__sent[window.__sent.length - 1].payload : null;
+    els.saverAutoStart.checked = false;
+    if (els.saverAutoStart._listeners && els.saverAutoStart._listeners.change) els.saverAutoStart._listeners.change();
+    out.autoSent = window.__sent.length ? window.__sent[window.__sent.length - 1].payload : null;
+    applyStatus({ ...base, screensaver: { ...base.screensaver, autoStart: false, idleMinutes: 4, idleArmed: false, idleRemainingMs: 0 } });
+    out.autoCheckedOff = els.saverAutoStart.checked;
+    out.idleDisabledOff = els.saverIdle.disabled;
+    out.idleValueOff = els.saverIdle.value;
+    out.subOff = els.saverStatusSub.textContent;
+    applyStatus({ ...base, screensaver: { ...base.screensaver, active: true, index: 0, nextChangeMs: 12000, pressCount: 0 } });
+    out.stopHint0 = els.saverStatusSub.textContent;
+    applyStatus({ ...base, screensaver: { ...base.screensaver, active: true, index: 0, nextChangeMs: 12000, pressCount: 1 } });
+    out.stopHint1 = els.saverStatusSub.textContent;
+    applyStatus({ ...base, screensaver: { ...base.screensaver, autoStartBlocked: true } });
+    out.subBlocked = els.saverStatusSub.textContent;
     return out;
   })()`, context);
   eq(result.err1, 'The playlist is full (200 items). Remove an item first.', 'PI shows the uploadStart error');
@@ -723,6 +780,22 @@ async function testPiClientErrors() {
   eq(result.demoMsg, 'Wait for the current file to finish first.', 'PI shows the demo error');
   eq(result.ok5, 'resolved', 'PI resolves a successful uploadDone');
   eq(result.pendingAfterDone, true, 'PI clears the pending wait after uploadDone');
+  eq(result.autoChecked, true, 'PI shows auto-start on by default');
+  eq(result.autoDisabled, false, 'PI enables the auto-start switch when ready');
+  eq(result.idleValue, '2', 'PI shows the saved idle time');
+  eq(result.idleDisabled, false, 'PI enables the idle time when auto-start is on');
+  check(/auto-starts in 1:05/.test(result.subIdle), 'PI shows the idle countdown');
+  eq(result.idleSent && result.idleSent.type, 'setSaverOptions', 'changing idle time sends setSaverOptions');
+  eq(result.idleSent && result.idleSent.idleMinutes, 4, 'PI sends the chosen idle minutes');
+  eq(result.autoSent && result.autoSent.type, 'setSaverOptions', 'toggling auto-start sends setSaverOptions');
+  eq(result.autoSent && result.autoSent.autoStart, false, 'PI sends autoStart false when switched off');
+  eq(result.autoCheckedOff, false, 'PI reflects auto-start off from status');
+  eq(result.idleDisabledOff, true, 'PI disables idle time when auto-start is off');
+  eq(result.idleValueOff, '4', 'PI keeps the saved idle time while auto-start is off');
+  check(/Ready to loop 1 item/.test(result.subOff) && !/auto-starts/.test(result.subOff), 'PI hides the idle countdown when auto-start is off');
+  check(/twice to stop/.test(result.stopHint0), 'PI tells the user to press twice before any press');
+  check(/once more to stop/.test(result.stopHint1), 'PI tells the user one more press stops after the first press');
+  check(/auto-start is off until restart/.test(result.subBlocked) && !/auto-starts after/.test(result.subBlocked), 'PI explains that auto-start is blocked after unregistration');
 }
 
 // ---------------------------------------------------------------------------
@@ -787,6 +860,8 @@ function debugSummary(host, child) {
   const lines = [];
   const recent = host.log.slice(-25).map((m) => {
     if (m.event === 'setImage') return `setImage context=${m.context} imageLength=${m.payload && m.payload.image ? m.payload.image.length : 0}`;
+    if (m.event === 'setBackground') return `setBackground device=${m.device} imageLength=${m.payload && m.payload.image ? m.payload.image.length : 0} clearIcon=${m.payload && m.payload.clearIcon}`;
+    if (m.event === 'stopBackground' || m.event === 'registrationScreenSaverEvent') return `${m.event} device=${m.device}`;
     if (m.event === 'sendToPropertyInspector') {
       const p = m.payload || {};
       return `sendToPI ctx=${m.context} type=${p.type} phase=${p.phase || ''} used=${p.coverage ? p.coverage.used : ''} demo=${p.gif ? p.gif.demo : ''} name=${p.gif ? p.gif.name : ''} err=${p.error || p.message || ''}`;
@@ -809,7 +884,7 @@ function debugSummary(host, child) {
   return lines.join('\n');
 }
 
-function spawnPlugin({ pluginDir, dataDir, tmpRoot, host, saverMs }) {
+function spawnPlugin({ pluginDir, dataDir, tmpRoot, host, saverMs, idleMs }) {
   const args = [
     path.join(pluginDir, 'plugin', 'index.js'),
     '-port', String(host.port),
@@ -817,7 +892,7 @@ function spawnPlugin({ pluginDir, dataDir, tmpRoot, host, saverMs }) {
     '-registerEvent', 'registerPlugin',
     '-info', JSON.stringify({
       application: { platform: 'windows', version: '3.10.206.1103', language: 'en' },
-      plugin: { uuid: PLUGIN_UUID, version: '1.1.0' },
+      plugin: { uuid: PLUGIN_UUID, version: '1.2.0' },
       devices: [
         { id: 'CN001V3Device', name: 'Soomfon Stream Dock CN001', size: { columns: 5, rows: 3 }, type: 0 },
       ],
@@ -831,6 +906,7 @@ function spawnPlugin({ pluginDir, dataDir, tmpRoot, host, saverMs }) {
       GIFDECK_DATA_DIR: dataDir,
       APPDATA: path.join(tmpRoot, 'appdata-unused'),
       ...(saverMs ? { GIFDECK_TEST_SAVER_MS: String(saverMs) } : {}),
+      ...(idleMs ? { GIFDECK_TEST_IDLE_MS: String(idleMs) } : {}),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
@@ -964,13 +1040,13 @@ async function main() {
     console.error('\nSelf-test hard timeout. Aborting.');
     try { if (child) child.kill(); } catch (_) { /* ignore */ }
     process.exit(1);
-  }, 180000);
+  }, 240000);
 
   try {
     await host.start();
 
     await step('Plugin registers, loads defaults, and prepares the bundled demo', async () => {
-      child = spawnPlugin({ pluginDir, dataDir, tmpRoot, host, saverMs: SAVER_TEST_MS });
+      child = spawnPlugin({ pluginDir, dataDir, tmpRoot, host, saverMs: SAVER_TEST_MS, idleMs: 3600000 });
       await host.waitFor(
         (m) => m.event === 'registerPlugin' && m.uuid === PLUGIN_UUID,
         'registerPlugin', 0, 8000
@@ -991,7 +1067,7 @@ async function main() {
         'ready demo status', 0, 30000
       );
       checkPiRouting(host, PI_ACTION_RUN1, appearFrom, 'initial panel');
-      eq(status.version, '1.1.0', 'status version');
+      eq(status.version, '1.2.0', 'status version');
       eq(status.gif.kind, 'gif', 'demo status kind');
       eq(status.gif.format, 'gif', 'demo status format');
       eq(status.main.name, 'Demo animation', 'main name');
@@ -1002,6 +1078,14 @@ async function main() {
       eq(status.screensaver.items.length, 0, 'empty playlist at start');
       eq(status.screensaver.maxItems, 200, 'playlist cap');
       eq(status.screensaver.intervals.join(','), '30,60,120,300', 'screensaver interval choices');
+      eq(status.screensaver.autoStart, true, 'auto-start is on by default');
+      eq(status.screensaver.autoStartBlocked, false, 'auto-start is not blocked by default');
+      eq(status.screensaver.idleMinutes, 2, 'default idle time is 2 minutes');
+      eq(status.screensaver.idleMinutesChoices.join(','), '1,2,3,4,5', 'idle minute choices');
+      eq(status.screensaver.idleArmed, false, 'no idle timer before GIF keys appear');
+      eq(status.screensaver.pressCount, 0, 'no stop presses at start');
+      eq(status.screensaver.pressesToStop, 2, 'two presses stop the screensaver');
+      eq(status.screensaver.fullDeckBackground, false, 'no full-deck background while the screensaver is off');
       eq(status.screensaver.index, -1, 'no playlist index at start');
       eq(status.screensaver.nextChangeMs, 0, 'no countdown at start');
       eq(status.gif.name, 'Demo animation', 'demo GIF name');
@@ -1031,6 +1115,7 @@ async function main() {
       appearRun(host, 'run1', infoContexts);
       const full = await host.waitForStatus((s) => s.coverage.used === 15, 'coverage 15', from, 8000);
       eq(full.coverage.total, 15, 'coverage total');
+      eq(full.screensaver.idleArmed, false, 'idle timer waits for a playlist before arming');
       eq(full.coverage.missing.length, 0, 'no missing keys');
       eq(full.coverage.keys.filter((k) => k.present).length, 15, 'all 15 present');
       check(full.coverage.keys.every((k) => k.col < 5 && k.row < 3), 'coverage only covers 5x3 keys');
@@ -1248,9 +1333,11 @@ async function main() {
       const stateFile = path.join(dataDir, 'state.json');
       check(fs.existsSync(stateFile), 'state.json exists');
       const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-      eq(state.version, 2, 'state version');
+      eq(state.version, 3, 'state version');
       eq(state.saver.running, false, 'state saver running');
       eq(state.saver.intervalSec, 60, 'state saver interval');
+      eq(state.saver.autoStart, true, 'state saver auto-start');
+      eq(state.saver.idleMinutes, 2, 'state saver idle minutes');
       eq(state.saver.items.length, 0, 'state saver items');
       eq(state.gifId, savedId, 'state gifId');
       eq(state.gifName, 'Test Clip.gif', 'state gifName');
@@ -1357,12 +1444,14 @@ async function main() {
       eq(ss.items[2].width + 'x' + ss.items[2].height, '80x60', 'JPG item size');
       eq(ss.intervalSec, 60, 'default screensaver interval is 1 minute');
       eq(ss.active, false, 'screensaver off after uploads');
+      eq(status.screensaver.idleArmed, true, 'idle timer is armed after playlist items are added');
+      check(status.screensaver.idleRemainingMs > 0, 'idle countdown is running after playlist items are added');
       eq(status.gif.name, 'Test Clip.gif', 'main GIF stays active while adding playlist items');
       eq(status.gif.kind, 'gif', 'main GIF kind');
       checkPiRouting(host, PI_ACTION_RUN1, stepFrom, 'playlist uploads');
 
       const state = JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8'));
-      eq(state.version, 2, 'state version 2');
+      eq(state.version, 3, 'state version 3');
       eq(state.saver.running, false, 'state saver not running');
       eq(state.saver.items.length, 3, 'state playlist count');
       eq(state.saver.items.map((i) => i.id).join(','), [gifItemId, pngItemId, jpgItemId].join(','), 'state playlist ids');
@@ -1397,6 +1486,44 @@ async function main() {
       host.sendToPlugin({ type: 'setSaverOptions', intervalSec: 60 });
       status = await host.waitForStatus((s) => s.screensaver.intervalSec === 60, 'interval 60 status', from, 3000);
       eq(status.screensaver.items.length, 3, 'changing interval keeps items');
+
+      // Idle auto-start settings: 1-5 minutes and on/off.
+      from = host.log.length;
+      host.sendToPlugin({ type: 'setSaverOptions', idleMinutes: 9 });
+      const idleErr = await host.waitFor(
+        (m) => m.event === 'sendToPropertyInspector' && m.payload && m.payload.type === 'error',
+        'invalid idle minutes error', from, 3000
+      );
+      check(/1 to 5 minutes/.test(idleErr.payload.message), 'invalid idle time explains the 1-5 minute range');
+      status = await currentStatus();
+      eq(status.screensaver.idleMinutes, 2, 'invalid idle time leaves 2 minutes');
+      from = host.log.length;
+      host.sendToPlugin({ type: 'setSaverOptions', autoStart: 'yes' });
+      const autoErr = await host.waitFor(
+        (m) => m.event === 'sendToPropertyInspector' && m.payload && m.payload.type === 'error',
+        'invalid auto-start value error', from, 3000
+      );
+      check(/Auto-start must be on or off/.test(autoErr.payload.message), 'invalid auto-start value is rejected');
+      from = host.log.length;
+      host.sendToPlugin({ type: 'setSaverOptions', idleMinutes: 5 });
+      status = await host.waitForStatus((s) => s.screensaver.idleMinutes === 5, 'idle 5 minutes status', from, 3000);
+      eq(JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8')).saver.idleMinutes, 5, 'state idle minutes 5');
+      from = host.log.length;
+      host.sendToPlugin({ type: 'setSaverOptions', autoStart: false });
+      status = await host.waitForStatus((s) => s.screensaver.autoStart === false, 'auto-start off status', from, 3000);
+      eq(status.screensaver.idleArmed, false, 'no idle timer when auto-start is off');
+      eq(status.screensaver.idleRemainingMs, 0, 'no idle countdown when auto-start is off');
+      const offState = JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8'));
+      eq(offState.saver.autoStart, false, 'state auto-start false');
+      eq(offState.saver.idleMinutes, 5, 'state keeps idle minutes 5');
+      from = host.log.length;
+      host.sendToPlugin({ type: 'setSaverOptions', autoStart: true, idleMinutes: 2 });
+      status = await host.waitForStatus(
+        (s) => s.screensaver.autoStart === true && s.screensaver.idleMinutes === 2,
+        'auto-start back on status', from, 3000
+      );
+      eq(status.screensaver.idleArmed, true, 'idle timer armed again');
+      check(status.screensaver.idleRemainingMs > 0, 'idle countdown restarts');
 
       // Reorder: move JPG up, then GIF down and back up.
       from = host.log.length;
@@ -1451,6 +1578,13 @@ async function main() {
       eq(first.canPause, false, 'pause is disabled during the screensaver');
       eq(first.paused, false, 'not paused during screensaver');
       check(first.screensaver.nextChangeMs > 0, 'next change countdown is running');
+      eq(first.screensaver.idleArmed, false, 'idle timer stops while the screensaver runs');
+      eq(first.screensaver.pressCount, 0, 'panel start does not count as a deck press');
+      eq(first.screensaver.pressesToStop, 2, 'two deck presses stop the screensaver');
+      eq(first.screensaver.fullDeckBackground, false, '15 of 15 keys use tile mode');
+      eq(first.screensaver.autoStartBlocked, false, 'auto-start is not blocked');
+      eq(host.log.slice(stepFrom).filter((m) => m.event === 'registrationScreenSaverEvent').length, 0, 'full key coverage does not register for host screensaver events');
+      eq(host.log.slice(stepFrom).filter((m) => m.event === 'setBackground').length, 0, 'full key coverage does not need the host background');
       eq(first.main.name, 'Test Clip.gif', 'main GIF remembered while screensaver plays');
       eq(first.main.demo, false, 'main GIF is the custom GIF');
       const state1 = JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8'));
@@ -1504,24 +1638,53 @@ async function main() {
       checkPiRouting(host, PI_ACTION_RUN1, stepFrom, 'screensaver loop');
     });
 
-    await step('Pressing any deck key stops the screensaver and returns to the main GIF', async () => {
-      const from = host.log.length;
+    await step('Two deck key presses stop the screensaver and return to the main GIF', async () => {
+      // First press: counted, screensaver stays on.
+      let from = host.log.length;
       host.send({
         event: 'keyUp', action: TILE_UUID, context: 'run1-key-3-2',
         payload: { settings: {}, coordinates: { column: 3, row: 2 } },
       });
-      const status = await host.waitForStatus(
+      let status = await host.waitForStatus(
+        (s) => s.screensaver.active === true && s.screensaver.pressCount === 1,
+        'first stop press counted', from, 3000
+      );
+      eq(status.screensaver.running, true, 'one press keeps the screensaver running');
+      eq(status.screensaver.items.length, 3, 'playlist still active after one press');
+      check(status.screensaver.nextChangeMs > 0, 'saver countdown still running after one press');
+      eq(JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8')).saver.running, true, 'one press keeps running=true');
+      // A second signal from the same physical press must not count again.
+      host.send({
+        event: 'keyUpCord', device: 'CN001V3Device',
+        payload: { coordinates: { x: 3, y: 2 }, size: { width: 144, height: 144 } },
+        isInMultiAction: false,
+      });
+      await sleep(110);
+      const stillOn = await currentStatus();
+      eq(stillOn.screensaver.pressCount, 1, 'duplicate wake signal from one press is ignored');
+      eq(stillOn.screensaver.active, true, 'screensaver stays on after a duplicate signal');
+      // Second physical press: counted once more, screensaver stops.
+      await sleep(300);
+      from = host.log.length;
+      host.send({
+        event: 'keyUpCord', device: 'CN001V3Device',
+        payload: { coordinates: { x: 1, y: 0 }, size: { width: 144, height: 144 } },
+        isInMultiAction: false,
+      });
+      status = await host.waitForStatus(
         (s) => s.screensaver.active === false && s.phase === 'ready' && s.gif && s.gif.name === 'Test Clip.gif' && s.gif.kind === 'gif',
-        'main GIF restored after wake', from, 10000
+        'main GIF restored after second press', from, 10000
       );
       eq(status.gif.demo, false, 'custom main GIF restored');
       eq(status.gif.frames, 12, 'main GIF frames');
       eq(status.screensaver.running, false, 'screensaver stopped and saved off');
+      eq(status.screensaver.pressCount, 0, 'press count clears after stop');
       eq(status.screensaver.items.length, 3, 'playlist kept after wake');
       eq(status.screensaver.index, -1, 'no active playlist index when off');
       eq(status.screensaver.nextChangeMs, 0, 'countdown cleared');
       eq(status.paused, false, 'not paused after wake');
       eq(status.canPause, true, 'pause is available again');
+      eq(status.screensaver.idleArmed, true, 'idle auto-start timer arms after the stop');
       const state = JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8'));
       eq(state.saver.running, false, 'wake persisted running=false');
       eq(state.saver.items.length, 3, 'wake keeps playlist on disk');
@@ -1533,13 +1696,13 @@ async function main() {
       eq(after.screensaver.active, false, 'screensaver stays off after wake');
       eq(after.screensaver.running, false, 'screensaver does not auto-resume');
       eq(after.gif.name, 'Test Clip.gif', 'main GIF stays active');
-      // Normal key behavior is back: a press pauses, the next press resumes.
+      // Pause and resume now come from the panel button.
       let pressFrom = host.log.length;
-      host.send({ event: 'keyUp', action: TILE_UUID, context: 'run1-key-3-2', payload: {} });
+      host.sendToPlugin({ type: 'togglePause' });
       const paused = await host.waitForStatus((s) => s.paused === true, 'pause after screensaver', pressFrom, 3000);
       eq(paused.screensaver.active, false, 'pause does not start the screensaver');
       pressFrom = host.log.length;
-      host.send({ event: 'keyUp', action: TILE_UUID, context: 'run1-key-3-2', payload: {} });
+      host.sendToPlugin({ type: 'togglePause' });
       await host.waitForStatus((s) => s.paused === false, 'resume after screensaver', pressFrom, 3000);
     });
 
@@ -1625,12 +1788,13 @@ async function main() {
 
     await step('Restart restores saved state and resumes the running screensaver', async () => {
       const preRestartState = JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8'));
+      eq(preRestartState.version, 3, 'state before restart is version 3');
       eq(preRestartState.saver.running, true, 'state before restart has saver running');
       host.closePi(PI_ACTION_RUN1);
       await sleep(40);
       await stopChild(child);
       const restartFrom = host.log.length;
-      child = spawnPlugin({ pluginDir, dataDir, tmpRoot, host, saverMs: SAVER_TEST_MS });
+      child = spawnPlugin({ pluginDir, dataDir, tmpRoot, host, saverMs: SAVER_TEST_MS, idleMs: 3600000 });
       await host.waitFor((m) => m.event === 'registerPlugin' && m.uuid === PLUGIN_UUID, 'registerPlugin after restart', restartFrom, 8000);
       await host.waitFor((m) => m.event === 'getGlobalSettings', 'getGlobalSettings after restart', restartFrom, 3000);
       host.sendGlobalSettings({});
@@ -1821,6 +1985,9 @@ async function main() {
       eq(pushed.payload.screensaver.active, false, 'screensaver still off after reopening the panel');
       eq(pushed.payload.screensaver.items.length, 1, 'playlist kept after reopening the panel');
       eq(pushed.payload.screensaver.items[0].id, pngItemId, 'playlist item kept after reopening the panel');
+      eq(pushed.payload.screensaver.idleArmed, true, 'idle timer arms again after the aborted upload');
+      check(pushed.payload.screensaver.idleRemainingMs > 0, 'idle countdown runs again after the aborted upload');
+      eq(pushed.payload.screensaver.autoStartBlocked, false, 'auto-start is not blocked by an aborted upload');
 
       from = host.log.length;
       host.sendToPlugin({ type: 'getStatus' });
@@ -1872,7 +2039,7 @@ async function main() {
       await legacyHost.start();
       try {
         const from = legacyHost.log.length;
-        let legacyChild = spawnPlugin({ pluginDir, dataDir: legacyDir, tmpRoot, host: legacyHost, saverMs: SAVER_TEST_MS });
+        let legacyChild = spawnPlugin({ pluginDir, dataDir: legacyDir, tmpRoot, host: legacyHost, saverMs: SAVER_TEST_MS, idleMs: 3600000 });
         try {
           await legacyHost.waitFor((m) => m.event === 'registerPlugin' && m.uuid === PLUGIN_UUID, 'registerPlugin legacy', from, 8000);
           await legacyHost.waitFor((m) => m.event === 'getGlobalSettings', 'getGlobalSettings legacy', from, 3000);
@@ -1884,25 +2051,29 @@ async function main() {
             (s) => s.phase === 'ready' && s.gif && s.gif.name === 'Legacy Clip.gif' && s.options.fit === 'fit' && s.options.gaps === false && s.options.speed === 1.5,
             'legacy GIF restored', appearFrom, 10000
           );
-          eq(status.version, '1.1.0', 'legacy status version');
+          eq(status.version, '1.2.0', 'legacy status version');
           eq(status.gif.demo, false, 'legacy GIF kept');
           eq(status.gif.frames, 12, 'legacy GIF frames');
           eq(status.gif.durationMs, 12 * Math.max(33, Math.round(100 / 1.5)), 'legacy speed applied');
           eq(status.screensaver.active, false, 'legacy saver off');
           eq(status.screensaver.items.length, 0, 'legacy playlist empty');
           eq(status.screensaver.intervalSec, 60, 'legacy saver default interval');
+          eq(status.screensaver.autoStart, true, 'legacy saver gets auto-start on');
+          eq(status.screensaver.idleMinutes, 2, 'legacy saver gets a 2 minute idle time');
           checkPiRouting(legacyHost, 'pi-legacy-1', appearFrom, 'legacy panel');
           check(
-            legacyHost.log.slice(from).some((m) => m.event === 'setGlobalSettings' && m.payload && m.payload.version === 2 &&
+            legacyHost.log.slice(from).some((m) => m.event === 'setGlobalSettings' && m.payload && m.payload.version === 3 &&
               m.payload.gifId === savedId && m.payload.saver && Array.isArray(m.payload.saver.items)),
-            'version 1 global settings upgraded to version 2'
+            'version 1 global settings upgraded to version 3'
           );
           const disk = JSON.parse(fs.readFileSync(path.join(legacyDir, 'state.json'), 'utf8'));
-          eq(disk.version, 2, 'legacy state.json upgraded to version 2');
+          eq(disk.version, 3, 'legacy state.json upgraded to version 3');
           eq(disk.gifId, savedId, 'legacy state gifId kept');
           eq(disk.options.speed, 1.5, 'legacy state speed kept');
           eq(disk.options.fit, 'fit', 'legacy state fit kept');
           eq(disk.saver.items.length, 0, 'legacy state playlist empty');
+          eq(disk.saver.autoStart, true, 'legacy state gets auto-start on');
+          eq(disk.saver.idleMinutes, 2, 'legacy state gets a 2 minute idle time');
           eq(fs.readdirSync(path.join(legacyDir, 'gifs')).join(','), `${savedId}.gif`, 'legacy GIF file kept');
         } finally {
           try { legacyHost.closePi('pi-legacy-1'); } catch (_) { /* ignore */ }
@@ -1929,7 +2100,7 @@ async function main() {
         };
         fs.writeFileSync(path.join(legacyDir, 'state.json'), JSON.stringify(fullState));
         const capFrom = legacyHost.log.length;
-        legacyChild = spawnPlugin({ pluginDir, dataDir: legacyDir, tmpRoot, host: legacyHost, saverMs: SAVER_TEST_MS });
+        legacyChild = spawnPlugin({ pluginDir, dataDir: legacyDir, tmpRoot, host: legacyHost, saverMs: SAVER_TEST_MS, idleMs: 3600000 });
         try {
           await legacyHost.waitFor((m) => m.event === 'registerPlugin' && m.uuid === PLUGIN_UUID, 'registerPlugin cap', capFrom, 8000);
           await legacyHost.waitFor((m) => m.event === 'getGlobalSettings', 'getGlobalSettings cap', capFrom, 3000);
@@ -1944,6 +2115,12 @@ async function main() {
           eq(status.screensaver.maxItems, 200, 'cap reported as 200');
           eq(status.screensaver.items[199].name, 'Cap 199.png', 'last playlist item present');
           eq(status.screensaver.running, false, 'full playlist not running');
+          eq(status.screensaver.autoStart, true, 'version 2 state gets auto-start on');
+          eq(status.screensaver.idleMinutes, 2, 'version 2 state gets a 2 minute idle time');
+          const capDisk = JSON.parse(fs.readFileSync(path.join(legacyDir, 'state.json'), 'utf8'));
+          eq(capDisk.version, 3, 'version 2 state.json upgraded to version 3');
+          eq(capDisk.saver.autoStart, true, 'version 2 disk state gets auto-start on');
+          eq(capDisk.saver.idleMinutes, 2, 'version 2 disk state gets a 2 minute idle time');
           eq(fs.readdirSync(mediaDir).length, 200, 'all 200 playlist files kept');
           const errFrom = legacyHost.log.length;
           legacyHost.sendToPlugin({ type: 'uploadStart', uploadId: 'cap-over', name: 'One Too Many.png', size: pngFixture.length, target: 'playlist' });
@@ -1968,6 +2145,313 @@ async function main() {
         }
       } finally {
         await legacyHost.stop();
+      }
+    });
+
+    await step('Partial keys: screensaver uses full-deck background, deck start, and two-press stop', async () => {
+      const bgDir = path.join(tmpRoot, 'bgData');
+      fs.mkdirSync(path.join(bgDir, 'media'), { recursive: true });
+      fs.mkdirSync(path.join(bgDir, 'gifs'), { recursive: true });
+      fs.writeFileSync(path.join(bgDir, 'media', `${gifItemId}.gif`), uploadGif);
+      fs.writeFileSync(path.join(bgDir, 'media', `${pngItemId}.png`), pngFixture);
+      const bgState = {
+        version: 3, gifId: '', gifName: 'Demo animation', gifSize: 0,
+        options: { fit: 'fill', gaps: true, speed: 1 },
+        saver: {
+          running: false, intervalSec: 60, autoStart: true, idleMinutes: 2,
+          items: [
+            { id: gifItemId, name: 'Loop Animation.gif', kind: 'gif', format: 'gif', size: uploadGif.length, width: 200, height: 112, frames: 12, durationMs: 1200 },
+            { id: pngItemId, name: 'Blue Pattern.png', kind: 'image', format: 'png', size: pngFixture.length, width: 96, height: 64, frames: 1, durationMs: 0 },
+          ],
+        },
+      };
+      fs.writeFileSync(path.join(bgDir, 'state.json'), JSON.stringify(bgState));
+      const bgHost = new MockHost();
+      await bgHost.start();
+      let bgChild = null;
+      try {
+        const startFrom = bgHost.log.length;
+        bgChild = spawnPlugin({ pluginDir, dataDir: bgDir, tmpRoot, host: bgHost, saverMs: 5000, idleMs: 3600000 });
+        await bgHost.waitFor((m) => m.event === 'registerPlugin' && m.uuid === PLUGIN_UUID, 'registerPlugin background host', startFrom, 8000);
+        await bgHost.waitFor((m) => m.event === 'getGlobalSettings', 'getGlobalSettings background host', startFrom, 3000);
+        bgHost.sendGlobalSettings(bgState);
+        const piFrom = bgHost.log.length;
+        bgHost.openPi('pi-bg-1');
+        bgHost.sendToPlugin({ type: 'getStatus' });
+        await bgHost.waitForStatus((s) => s.phase === 'ready' && s.coverage.used === 0, 'background host ready', piFrom, 30000);
+
+        // Only one key runs Full Deck GIF.
+        const keyCtx = 'bg-key-2-1';
+        const appearFrom = bgHost.log.length;
+        bgHost.send({
+          event: 'willAppear', action: TILE_UUID, context: keyCtx, device: 'CN001V3Device',
+          payload: { controller: 'Keypad', coordinates: { column: 2, row: 1 }, settings: {}, isInMultiAction: false },
+        });
+        let status = await bgHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.coverage.used === 1 && s.screensaver.idleArmed === true,
+          'single key coverage', appearFrom, 10000
+        );
+        eq(status.coverage.used, 1, 'only one GIF Deck key is present');
+        eq(status.screensaver.fullDeckBackground, false, 'full-deck background flag is off before start');
+
+        // Start from the panel button.
+        let from = bgHost.log.length;
+        bgHost.sendToPlugin({ type: 'startScreensaver' });
+        status = await bgHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.index === 0 &&
+            s.screensaver.fullDeckBackground === true,
+          'partial coverage screensaver ready', from, 30000
+        );
+        eq(status.screensaver.pressCount, 0, 'panel start needs two deck presses');
+        eq(status.screensaver.idleArmed, false, 'idle timer stops during the screensaver');
+        check(
+          bgHost.log.slice(from).some((m) => m.event === 'registrationScreenSaverEvent' && m.device === 'CN001V3Device' && m.context === PLUGIN_UUID),
+          'plugin registers for screensaver events on the deck device'
+        );
+        const firstBg = await bgHost.waitFor(
+          (m) => m.event === 'setBackground' && m.device === 'CN001V3Device',
+          'first full-deck background', from, 5000
+        );
+        eq(firstBg.payload.clearIcon, true, 'background clears the action icons while active');
+        const bgPng = decodeDataUrlPng(firstBg.payload.image);
+        eq(bgPng.width, 944, 'background image is the full 5x3 panel width');
+        eq(bgPng.height, 544, 'background image is the full 5x3 panel height');
+        check(firstBg.payload.image.length > 100000, 'background image carries the whole panel');
+        // The GIF Deck key still gets its own tile after the background frame.
+        const tileMsgs = bgHost.log.slice(from).filter((m) => m.event === 'setImage' && m.context === keyCtx);
+        check(tileMsgs.length >= 1, 'the GIF Deck key gets its tile overlay');
+        const tilePng = decodeDataUrlPng(tileMsgs[0].payload.image);
+        check(tilePng.width === 144 && tilePng.height === 144, 'overlay tile is 144x144');
+        await waitUntil(
+          () => new Set(bgHost.log.slice(from).filter((m) => m.event === 'setBackground').map((m) => m.payload.image)).size >= 2,
+          5000, 'animated full-deck background frames'
+        );
+        check(
+          new Set(bgHost.log.slice(from).filter((m) => m.event === 'setBackground').map((m) => m.payload.image)).size >= 2,
+          'GIF screensaver sends several full-deck background frames'
+        );
+        eq(bgHost.log.slice(from).filter((m) => m.event === 'stopBackground').length, 0, 'stopBackground is not sent while active');
+
+        // Host wake signal #1 (key press): stays on, re-sends the screen, counts once.
+        let pressFrom = bgHost.log.length;
+        bgHost.send({ event: 'stopBackground', device: 'CN001V3Device', source: 'key' });
+        status = await bgHost.waitForStatus(
+          (s) => s.screensaver.active === true && s.screensaver.pressCount === 1,
+          'first wake press counted', pressFrom, 3000
+        );
+        eq(status.screensaver.running, true, 'first press keeps the screensaver running');
+        await bgHost.waitFor((m) => m.event === 'setBackground' && m.device === 'CN001V3Device', 'background re-asserted after first press', pressFrom, 3000);
+        eq(bgHost.log.slice(from).filter((m) => m.event === 'stopBackground').length, 0, 'stopBackground command waits for the second press');
+        // keyUpCord for the same physical press is inside the dedupe window.
+        bgHost.send({
+          event: 'keyUpCord', device: 'CN001V3Device',
+          payload: { coordinates: { x: 2, y: 1 }, size: { width: 144, height: 144 } },
+          isInMultiAction: false,
+        });
+        await sleep(110);
+        let checkFrom = bgHost.log.length;
+        bgHost.sendToPlugin({ type: 'getStatus' });
+        status = await bgHost.waitForStatus(() => true, 'status after duplicate wake signal', checkFrom, 3000);
+        eq(status.screensaver.pressCount, 1, 'duplicate wake signal from the same press is not counted again');
+        eq(status.screensaver.active, true, 'screensaver stays on after a duplicate signal');
+
+        // Host wake signal #2 (a separate press): stops the screensaver.
+        await sleep(300);
+        pressFrom = bgHost.log.length;
+        bgHost.send({
+          event: 'keyUpCord', device: 'CN001V3Device',
+          payload: { coordinates: { x: 4, y: 0 }, size: { width: 144, height: 144 } },
+          isInMultiAction: false,
+        });
+        status = await bgHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === false && s.gif && s.gif.demo === true,
+          'screensaver stopped after second press', pressFrom, 30000
+        );
+        eq(status.screensaver.running, false, 'stopped screensaver clears running');
+        eq(status.screensaver.pressCount, 0, 'press count clears after stop');
+        eq(status.screensaver.fullDeckBackground, false, 'full-deck background flag clears after stop');
+        const stopMsgs = bgHost.log.slice(pressFrom).filter((m) => m.event === 'stopBackground');
+        check(stopMsgs.length >= 1, 'plugin sends stopBackground when the screensaver stops');
+        eq(stopMsgs[0].device, 'CN001V3Device', 'stopBackground targets the deck device');
+        eq(stopMsgs[0].payload.clearIcon, true, 'stopBackground restores the key icons');
+        const bgCountAtStop = bgHost.log.slice(pressFrom).filter((m) => m.event === 'setBackground').length;
+        check(bgHost.log.slice(pressFrom).some((m) => m.event === 'setImage' && m.context === keyCtx), 'main GIF repaints the GIF Deck key after stop');
+        await sleep(350);
+        eq(bgHost.log.slice(pressFrom).filter((m) => m.event === 'setBackground').length, bgCountAtStop, 'no background frames are sent after stop');
+        eq(JSON.parse(fs.readFileSync(path.join(bgDir, 'state.json'), 'utf8')).saver.running, false, 'stop saves running=false');
+        check(status.screensaver.idleArmed === true && status.screensaver.idleRemainingMs > 0, 'idle timer arms again after stop');
+
+        // Start from the deck key: the start press counts as the first press.
+        from = bgHost.log.length;
+        bgHost.send({ event: 'keyUp', action: TILE_UUID, context: keyCtx, payload: {} });
+        status = await bgHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.index === 0 &&
+            s.screensaver.fullDeckBackground === true,
+          'deck key starts the screensaver', from, 30000
+        );
+        eq(status.screensaver.pressCount, 1, 'deck start press counts as the first stop press');
+        check(bgHost.log.slice(from).some((m) => m.event === 'setBackground'), 'deck-started screensaver sends the full-deck background');
+        await bgHost.waitFor((m) => m.event === 'setImage' && m.context === keyCtx, 'deck-started tile overlay', from, 5000);
+        // Wait past the start-press lock, then one more press stops it.
+        await sleep(420);
+        from = bgHost.log.length;
+        bgHost.send({ event: 'keyUp', action: TILE_UUID, context: keyCtx, payload: {} });
+        status = await bgHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === false && s.gif && s.gif.demo === true,
+          'one more press stops a deck-started screensaver', from, 30000
+        );
+        check(bgHost.log.slice(from).some((m) => m.event === 'stopBackground' && m.device === 'CN001V3Device'), 'deck-start stop clears the background');
+        check(bgHost.log.slice(from).some((m) => m.event === 'setImage' && m.context === keyCtx), 'main GIF repaints after deck-start stop');
+        eq(bgHost.piRoutingErrors.length, 0, 'no PI routing errors in the background host');
+        eq(bgHost.protocolError, null, 'no protocol errors in the background host');
+        bgHost.closePi('pi-bg-1');
+      } finally {
+        await stopChild(bgChild);
+        await bgHost.stop();
+      }
+    });
+
+    await step('Idle auto-start: key activity resets the timer, two presses stop, unregistration blocks idle start', async () => {
+      const idleDir = path.join(tmpRoot, 'idleData');
+      fs.mkdirSync(path.join(idleDir, 'media'), { recursive: true });
+      fs.mkdirSync(path.join(idleDir, 'gifs'), { recursive: true });
+      fs.writeFileSync(path.join(idleDir, 'media', `${pngItemId}.png`), pngFixture);
+      const idleState = {
+        version: 3, gifId: '', gifName: 'Demo animation', gifSize: 0,
+        options: { fit: 'fill', gaps: true, speed: 1 },
+        saver: {
+          running: false, intervalSec: 60, autoStart: true, idleMinutes: 2,
+          items: [{ id: pngItemId, name: 'Blue Pattern.png', kind: 'image', format: 'png', size: pngFixture.length, width: 96, height: 64, frames: 1, durationMs: 0 }],
+        },
+      };
+      fs.writeFileSync(path.join(idleDir, 'state.json'), JSON.stringify(idleState));
+      const idleHost = new MockHost();
+      await idleHost.start();
+      let idleChild = null;
+      try {
+        const startFrom = idleHost.log.length;
+        idleChild = spawnPlugin({ pluginDir, dataDir: idleDir, tmpRoot, host: idleHost, saverMs: 5000, idleMs: 1200 });
+        await idleHost.waitFor((m) => m.event === 'registerPlugin' && m.uuid === PLUGIN_UUID, 'registerPlugin idle host', startFrom, 8000);
+        await idleHost.waitFor((m) => m.event === 'getGlobalSettings', 'getGlobalSettings idle host', startFrom, 3000);
+        idleHost.sendGlobalSettings(idleState);
+        const piFrom = idleHost.log.length;
+        idleHost.openPi('pi-idle-1');
+        idleHost.sendToPlugin({ type: 'getStatus' });
+        await idleHost.waitForStatus((s) => s.phase === 'ready' && s.coverage.used === 0, 'idle host ready', piFrom, 30000);
+        const keyCtx = 'idle-key-1-1';
+        let from = idleHost.log.length;
+        idleHost.send({
+          event: 'willAppear', action: TILE_UUID, context: keyCtx, device: 'CN001V3Device',
+          payload: { controller: 'Keypad', coordinates: { column: 1, row: 1 }, settings: {}, isInMultiAction: false },
+        });
+        let status = await idleHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.coverage.used === 1 && s.screensaver.idleArmed === true,
+          'idle timer armed', from, 10000
+        );
+        eq(status.screensaver.autoStart, true, 'auto-start is on');
+        eq(status.screensaver.autoStartBlocked, false, 'auto-start is not blocked at first');
+        eq(status.screensaver.idleMinutes, 2, 'saved idle minutes shown');
+        check(status.screensaver.idleRemainingMs > 0, 'idle countdown is running');
+
+        // A press on any deck key (outside the saver) resets the idle countdown.
+        await sleep(500);
+        idleHost.send({
+          event: 'keyUpCord', device: 'CN001V3Device',
+          payload: { coordinates: { x: 0, y: 0 }, size: { width: 144, height: 144 } },
+          isInMultiAction: false,
+        });
+        await sleep(850); // ~1.35 s after key appear, but only ~0.85 s after the press.
+        let checkFrom = idleHost.log.length;
+        idleHost.sendToPlugin({ type: 'getStatus' });
+        status = await idleHost.waitForStatus(() => true, 'status before idle start', checkFrom, 3000);
+        eq(status.screensaver.active, false, 'key activity resets the idle timer');
+        eq(status.screensaver.idleArmed, true, 'idle timer stays armed after a key press');
+
+        // With no more activity, the screensaver starts by itself.
+        from = idleHost.log.length;
+        status = await idleHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.fullDeckBackground === true && s.screensaver.index === 0,
+          'idle screensaver auto-start', from, 5000
+        );
+        eq(status.screensaver.pressCount, 0, 'auto-start does not count as a deck press');
+        eq(status.screensaver.idleArmed, false, 'idle timer stops after auto-start');
+        eq(status.screensaver.idleRemainingMs, 0, 'idle countdown stops after auto-start');
+        check(idleHost.log.slice(from).some((m) => m.event === 'setBackground' && m.device === 'CN001V3Device'), 'auto-started screensaver fills the deck with a background');
+        check(idleHost.log.slice(from).some((m) => m.event === 'registrationScreenSaverEvent' && m.device === 'CN001V3Device'), 'auto-start registers the screensaver');
+
+        // Two presses stop it: first counted, second stops.
+        let pressFrom = idleHost.log.length;
+        idleHost.send({
+          event: 'keyUpCord', device: 'CN001V3Device',
+          payload: { coordinates: { x: 3, y: 2 }, size: { width: 144, height: 144 } },
+          isInMultiAction: false,
+        });
+        status = await idleHost.waitForStatus((s) => s.screensaver.active === true && s.screensaver.pressCount === 1, 'auto-started saver first press', pressFrom, 3000);
+        eq(status.screensaver.running, true, 'first press after auto-start keeps the screensaver on');
+        await sleep(320);
+        pressFrom = idleHost.log.length;
+        idleHost.send({ event: 'stopBackground', device: 'CN001V3Device', source: 'key' });
+        status = await idleHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === false && s.gif && s.gif.demo === true,
+          'auto-started saver second press stops', pressFrom, 30000
+        );
+        eq(status.screensaver.pressCount, 0, 'press count clears after auto-started saver stops');
+        check(idleHost.log.slice(pressFrom).some((m) => m.event === 'stopBackground' && m.device === 'CN001V3Device'), 'stopBackground sent after auto-started saver');
+        eq(status.screensaver.idleArmed, true, 'idle timer arms again after the stop');
+
+        // It starts again by itself after the idle time.
+        from = idleHost.log.length;
+        status = await idleHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.pressCount === 0,
+          'second idle auto-start', from, 5000
+        );
+        check(status.screensaver.fullDeckBackground === true, 'second idle start uses the full-deck background');
+        await sleep(100); // let background frames flow
+
+        // Another plugin takes screensaver control: stop now and stay off.
+        from = idleHost.log.length;
+        idleHost.send({
+          event: 'unRegistrationScreenSaverEvent', action: TILE_UUID, context: keyCtx, device: 'CN001V3Device',
+        });
+        status = await idleHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === false && s.gif && s.gif.demo === true,
+          'unregistration stops the screensaver', from, 30000
+        );
+        eq(status.screensaver.idleArmed, false, 'idle auto-start is off after unregistration');
+        eq(status.screensaver.idleRemainingMs, 0, 'idle countdown is cleared after unregistration');
+        eq(status.screensaver.autoStartBlocked, true, 'unregistration marks auto-start as blocked');
+        check(idleHost.log.slice(from).some((m) => m.event === 'stopBackground' && m.device === 'CN001V3Device'), 'unregistration clears the background');
+        await sleep(1500); // longer than the test idle time (1.2 s)
+        checkFrom = idleHost.log.length;
+        idleHost.sendToPlugin({ type: 'getStatus' });
+        status = await idleHost.waitForStatus(() => true, 'status after unregistration', checkFrom, 3000);
+        eq(status.screensaver.active, false, 'screensaver does not auto-start after unregistration');
+        eq(idleHost.log.slice(from).filter((m) => m.event === 'setBackground').length, 0, 'no background frames after unregistration');
+
+        // The panel button still starts the screensaver while auto-start is blocked.
+        from = idleHost.log.length;
+        idleHost.sendToPlugin({ type: 'startScreensaver' });
+        status = await idleHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.index === 0,
+          'manual start after unregistration', from, 30000
+        );
+        eq(status.screensaver.pressCount, 0, 'manual start after unregistration needs two presses');
+        eq(status.screensaver.autoStartBlocked, true, 'manual start keeps auto-start blocked');
+        check(idleHost.log.slice(from).some((m) => m.event === 'setBackground'), 'manual start after unregistration still fills the deck');
+        await sleep(150);
+        from = idleHost.log.length;
+        idleHost.sendToPlugin({ type: 'stopScreensaver' });
+        status = await idleHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === false && s.gif && s.gif.demo === true,
+          'manual stop after unregistration', from, 30000
+        );
+        eq(status.screensaver.idleArmed, false, 'auto-start stays off after manual stop');
+        eq(idleHost.piRoutingErrors.length, 0, 'no PI routing errors in the idle host');
+        eq(idleHost.protocolError, null, 'no protocol errors in the idle host');
+        idleHost.closePi('pi-idle-1');
+      } finally {
+        await stopChild(idleChild);
+        await idleHost.stop();
       }
     });
   } catch (err) {

@@ -25,8 +25,8 @@ const {
 } = require('./gif-engine');
 const { detectMediaFormat, inspectImage, buildStillFrames } = require('./image-engine');
 
-const VERSION = '1.1.0';
-const STATE_VERSION = 2;
+const VERSION = '1.2.0';
+const STATE_VERSION = 3;
 const TILE_UUID = 'com.freebuff.streamdock.gifdeck.tile';
 const FALLBACK_PLUGIN_UUID = 'com.freebuff.streamdock.gifdeck';
 const DEMO_NAME = 'Demo animation';
@@ -36,6 +36,12 @@ const STALE_UPLOAD_MS = 120000;
 const MAX_SAVER_ITEMS = 200;
 const SAVER_INTERVALS_SEC = Object.freeze([30, 60, 120, 300]);
 const DEFAULT_SAVER_INTERVAL_SEC = 60;
+const SAVER_IDLE_MINUTES = Object.freeze([1, 2, 3, 4, 5]);
+const DEFAULT_SAVER_IDLE_MINUTES = 2;
+const SAVER_PRESSES_TO_STOP = 2;
+const PRESS_DEDUPE_MS = 250;
+const START_PRESS_LOCK_MS = 350;
+const BACKGROUND_MIN_INTERVAL_MS = 50;
 const MEDIA_EXT = Object.freeze({ gif: 'gif', png: 'png', jpeg: 'jpg' });
 
 const PLUGIN_ROOT = process.env.GIFDECK_PLUGIN_ROOT
@@ -140,7 +146,13 @@ function freshState() {
     gifName: DEMO_NAME,
     gifSize: 0,
     options: { fit: 'fill', gaps: true, speed: 1 },
-    saver: { running: false, intervalSec: DEFAULT_SAVER_INTERVAL_SEC, items: [] },
+    saver: {
+      running: false,
+      intervalSec: DEFAULT_SAVER_INTERVAL_SEC,
+      autoStart: true,
+      idleMinutes: DEFAULT_SAVER_IDLE_MINUTES,
+      items: [],
+    },
   };
 }
 
@@ -171,6 +183,9 @@ function normalizeSaver(input) {
   const src = input && typeof input === 'object' ? input : {};
   const interval = Number(src.intervalSec);
   const intervalSec = SAVER_INTERVALS_SEC.includes(interval) ? interval : DEFAULT_SAVER_INTERVAL_SEC;
+  const idle = Number(src.idleMinutes);
+  const idleMinutes = SAVER_IDLE_MINUTES.includes(idle) ? idle : DEFAULT_SAVER_IDLE_MINUTES;
+  const autoStart = src.autoStart === undefined ? true : !!src.autoStart;
   const items = [];
   const seen = new Set();
   if (Array.isArray(src.items)) {
@@ -182,7 +197,7 @@ function normalizeSaver(input) {
       if (items.length >= MAX_SAVER_ITEMS) break;
     }
   }
-  return { running: !!src.running && items.length > 0, intervalSec, items };
+  return { running: !!src.running && items.length > 0, intervalSec, autoStart, idleMinutes, items };
 }
 
 function normalizeStored(input) {
@@ -213,7 +228,7 @@ function saveDiskState(snapshot) {
 function loadDiskState() {
   try {
     const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
-    if (parsed && (parsed.version === 1 || parsed.version === STATE_VERSION)) {
+    if (parsed && [1, 2, STATE_VERSION].includes(parsed.version)) {
       return { state: normalizeStored(parsed), migrated: parsed.version !== STATE_VERSION };
     }
   } catch (_) { /* no state yet */ }
@@ -254,6 +269,14 @@ let screensaverActive = false;
 let saverIndex = 0;
 let saverTimer = null;
 let saverDueAt = 0;
+let saverPresses = 0;
+let saverPressLockedUntil = 0;
+let lastBackgroundAt = 0;
+let saverBlocked = false;
+const backgroundDevices = new Set();
+const registeredDevices = new Set();
+let lastActivityAt = Date.now();
+let idleTimer = null;
 
 let buildSeq = 0;
 let buildHandle = null;
@@ -400,6 +423,17 @@ function buildStatus() {
       active: saverOn,
       running: !!saver.running,
       intervalSec: saver.intervalSec,
+      autoStart: !!saver.autoStart,
+      autoStartBlocked: !!saverBlocked,
+      idleMinutes: saver.idleMinutes,
+      idleMinutesChoices: [...SAVER_IDLE_MINUTES],
+      idleArmed: !screensaverActive && !!idleTimer,
+      idleRemainingMs: !screensaverActive && saver.autoStart && idleTimer
+        ? Math.max(0, lastActivityAt + idleTimeoutMs() - Date.now())
+        : 0,
+      pressCount: saverOn ? saverPresses : 0,
+      pressesToStop: SAVER_PRESSES_TO_STOP,
+      fullDeckBackground: saverOn && saverNeedsBackground(),
       items: saver.items.map((it) => ({
         id: it.id,
         name: it.name,
@@ -502,8 +536,9 @@ function paintContext(inst, frameIdx) {
   return true;
 }
 
-function paintAll(frameIdx) {
+function paintAll(frameIdx, opts) {
   if (!frameSet) return;
+  if (screensaverActive) sendBackgroundFrame(frameIdx, !!(opts && opts.force));
   for (const inst of instances.values()) paintContext(inst, frameIdx);
 }
 
@@ -552,10 +587,10 @@ function tick() {
   scheduleTick();
 }
 
-function startPlayback(paint) {
+function startPlayback(paint, opts) {
   stopTimer();
   if (!frameSet || phase !== 'ready' || runtimePaused || !hasPlayableInstances()) return;
-  if (paint !== false) paintAll(currentFrameIndex);
+  if (paint !== false) paintAll(currentFrameIndex, opts);
   if (frameSet.frames.length <= 1) return;
   frameDueAt = Date.now() + frameSet.frames[currentFrameIndex].delayMs;
   scheduleTick();
@@ -632,6 +667,90 @@ function saverFile(item) {
 
 function hasPlayableSaverItems() {
   return state.saver.items.some((item) => fs.existsSync(saverFile(item)));
+}
+
+function hasKeypadInstances() {
+  for (const inst of instances.values()) if (inst.isKeypad) return true;
+  return false;
+}
+
+function saverDeviceIds() {
+  const ids = new Set();
+  for (const inst of instances.values()) {
+    if (inst.isKeypad && inst.device) ids.add(inst.device);
+  }
+  return [...ids];
+}
+
+// The full-deck background is only needed when some keys on the deck do not
+// run Full Deck GIF. With 15/15 keys, the normal tile mode already covers all keys.
+function saverNeedsBackground() {
+  if (!screensaverActive) return false;
+  const cfg = computeDeckConfig();
+  const cov = computeCoverage(cfg);
+  return cov.used < cov.total;
+}
+
+function isOurDeckMsg(msg) {
+  if (!msg || !msg.device) return true;
+  const device = String(msg.device);
+  for (const inst of instances.values()) {
+    if (inst.isKeypad && inst.device === device) return true;
+  }
+  return false;
+}
+
+function registerSaverDevice(device) {
+  if (!device || saverBlocked || !ws || ws.closed || registeredDevices.has(device)) return;
+  registeredDevices.add(device);
+  ws.send(JSON.stringify({ event: 'registrationScreenSaverEvent', device, context: PLUGIN_UUID }));
+}
+
+function registerSaverDevicesForActive() {
+  if (!screensaverActive || !saverNeedsBackground()) return;
+  for (const device of saverDeviceIds()) registerSaverDevice(device);
+}
+
+// Send the current full-panel frame to the host background layer. The host
+// clears the key icons (clearIcon) while the background is shown and restores
+// the layout when stopBackground arrives. Keys that run Full Deck GIF still get
+// their own tiles afterwards, which keeps them animated if the host background
+// layer is unavailable.
+function sendBackgroundFrame(frameIdx, force) {
+  if (!screensaverActive || !frameSet || !ws || ws.closed) return false;
+  if (!saverNeedsBackground()) return false;
+  const frame = frameSet.frames[frameIdx];
+  if (!frame || !frame.panelImage) return false;
+  const now = Date.now();
+  if (!force && now - lastBackgroundAt < BACKGROUND_MIN_INTERVAL_MS) return false;
+  lastBackgroundAt = now;
+  for (const device of saverDeviceIds()) {
+    registerSaverDevice(device);
+    backgroundDevices.add(device);
+    ws.send(JSON.stringify({
+      event: 'setBackground',
+      device,
+      payload: { image: frame.panelImage, clearIcon: true },
+    }));
+  }
+  return true;
+}
+
+function stopBackgroundAll() {
+  if (ws && !ws.closed) {
+    for (const device of backgroundDevices) {
+      ws.send(JSON.stringify({ event: 'stopBackground', device, payload: { clearIcon: true } }));
+    }
+  }
+  backgroundDevices.clear();
+  lastBackgroundAt = 0;
+}
+
+function endSaverDisplay() {
+  screensaverActive = false;
+  saverPresses = 0;
+  saverPressLockedUntil = 0;
+  stopBackgroundAll();
 }
 
 function firstAvailableSaverIndex(start) {
@@ -713,12 +832,12 @@ function inspectPlaylistMedia(buffer) {
   };
 }
 
-async function buildMediaFrames(buffer, options, layout, hooks) {
+async function buildMediaFrames(buffer, options, layout, hooks, buildOptions) {
   const format = detectMediaFormat(buffer);
-  if (format === 'gif') return buildFrames(buffer, options, layout, hooks);
+  if (format === 'gif') return buildFrames(buffer, options, layout, hooks, buildOptions);
   if (format === 'png' || format === 'jpeg') {
     const image = inspectImage(buffer);
-    const result = buildStillFrames(image, options, layout);
+    const result = buildStillFrames(image, options, layout, buildOptions);
     result.sourceBytes = buffer.length;
     if (hooks && hooks.onProgress) hooks.onProgress(1);
     return result;
@@ -738,6 +857,57 @@ function stopSaverTimer() {
     clearTimeout(saverTimer);
     saverTimer = null;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Idle auto-start
+// ---------------------------------------------------------------------------
+function idleTestOverrideMs() {
+  // Test hook: lets the self-test exercise the idle timer quickly.
+  const override = Number(process.env.GIFDECK_TEST_IDLE_MS);
+  if (Number.isFinite(override) && override >= 100) return Math.floor(override);
+  return 0;
+}
+
+function idleTimeoutMs() {
+  return idleTestOverrideMs() || state.saver.idleMinutes * 60000;
+}
+
+function stopIdleTimer() {
+  if (idleTimer) {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+}
+
+function canAutoStartNow() {
+  return !!state.saver.autoStart && !screensaverActive && !saverBlocked && !shuttingDown &&
+    state.saver.items.length > 0 && hasPlayableSaverItems() && hasKeypadInstances();
+}
+
+function refreshIdleTimer(reason) {
+  stopIdleTimer();
+  if (!canAutoStartNow()) return;
+  if (phase !== 'ready' && phase !== 'error') return;
+  if (upload || uploadBusy) return;
+  const wait = Math.max(0, lastActivityAt + idleTimeoutMs() - Date.now());
+  idleTimer = setTimeout(idleTick, wait);
+}
+
+function idleTick() {
+  idleTimer = null;
+  if (screensaverActive || shuttingDown) return;
+  if (!canAutoStartNow()) return;
+  if (phase !== 'ready' && phase !== 'error') { refreshIdleTimer('idle-wait'); return; }
+  if (upload || uploadBusy) { idleTimer = setTimeout(idleTick, 500); return; }
+  if (Date.now() + 2 < lastActivityAt + idleTimeoutMs()) { refreshIdleTimer('idle-early'); return; }
+  const result = startScreensaver('idle');
+  if (!result.ok && result.retry && canAutoStartNow()) idleTimer = setTimeout(idleTick, 500);
+}
+
+function resetIdle(reason) {
+  lastActivityAt = Date.now();
+  refreshIdleTimer(reason || 'activity');
 }
 
 function scheduleSaverTick() {
@@ -780,15 +950,21 @@ function advanceSaver() {
 
 function stopScreensaverInternal(reason) {
   const wasActive = screensaverActive;
-  screensaverActive = false;
+  endSaverDisplay();
   stopSaverTimer();
+  stopIdleTimer();
   runtimePaused = false;
   if (state.saver.running) {
     state = normalizeStored({ ...state, saver: { ...state.saver, running: false } });
     persistState();
   }
-  if (wasActive) void rebuild(reason || 'screensaver-stop');
-  else broadcastStatus();
+  if (wasActive) {
+    lastActivityAt = Date.now();
+    void rebuild(reason || 'screensaver-stop');
+  } else {
+    broadcastStatus();
+  }
+  refreshIdleTimer(reason || 'screensaver-stop');
 }
 
 function scheduleGeometryRebuild(delay) {
@@ -841,7 +1017,7 @@ async function rebuild(reason) {
         showingSaver = true;
       } else {
         // None of the playlist files can be read: stop the screensaver and show the main GIF.
-        screensaverActive = false;
+        endSaverDisplay();
         if (state.saver.running) { state.saver.running = false; persistState(); }
         fallbackNote = 'The screensaver playlist files were missing, so the main GIF is showing.';
       }
@@ -863,7 +1039,8 @@ async function rebuild(reason) {
           }
         },
         isCancelled: () => handle.cancelled || seq !== buildSeq,
-      }
+      },
+      { panelImage: showingSaver && saverNeedsBackground() }
     );
     if (seq !== buildSeq || handle.cancelled) {
       return { ok: false, cancelled: true, message: 'Cancelled' };
@@ -891,11 +1068,17 @@ async function rebuild(reason) {
       deferTimers = true;
       scheduleGeometryRebuild(0);
     } else if (!runtimePaused) {
-      startPlayback(true);
+      startPlayback(true, { force: showingSaver });
     } else {
       paintAll(currentFrameIndex);
     }
-    if (showingSaver && !deferTimers) scheduleSaverTick();
+    if (showingSaver) {
+      stopIdleTimer();
+      registerSaverDevicesForActive();
+      if (!deferTimers) scheduleSaverTick();
+    } else {
+      refreshIdleTimer('rebuild');
+    }
     broadcastStatus();
     const label = showingSaver
       ? `Screensaver ${saverIndex + 1}/${state.saver.items.length}: ${activeMeta.name}`
@@ -938,7 +1121,7 @@ async function rebuild(reason) {
           return { ok: false, message: lastError };
         }
       }
-      screensaverActive = false;
+      endSaverDisplay();
       stopSaverTimer();
       if (state.saver.running) {
         state = normalizeStored({ ...state, saver: { ...state.saver, running: false } });
@@ -965,6 +1148,7 @@ async function rebuild(reason) {
       geometryRebuildPending = false;
       scheduleGeometryRebuild(0);
     }
+    refreshIdleTimer('rebuild-error');
     broadcastStatus();
     return { ok: false, message: lastError };
   }
@@ -985,14 +1169,19 @@ function applyStoredState(next, reason) {
   state = next;
   runtimePaused = false;
   saveDiskState(state);
+  const wasActive = screensaverActive;
   const canRun = state.saver.running && hasPlayableSaverItems();
   if (canRun) {
     let idx = screensaverActive ? saverIndex : 0;
     if (idx < 0 || idx >= state.saver.items.length) idx = 0;
     screensaverActive = true;
     saverIndex = idx;
+    if (!wasActive) {
+      saverPresses = 0;
+      saverPressLockedUntil = 0;
+    }
   } else {
-    screensaverActive = false;
+    endSaverDisplay();
     stopSaverTimer();
     if (state.saver.running) {
       state = normalizeStored({ ...state, saver: { ...state.saver, running: false } });
@@ -1008,7 +1197,7 @@ function applyStoredState(next, reason) {
 
 function onGlobalSettings(rawSettings) {
   const incoming = rawSettings && typeof rawSettings === 'object' ? rawSettings : null;
-  const hasValid = !!(incoming && (incoming.version === 1 || incoming.version === STATE_VERSION));
+  const hasValid = !!(incoming && [1, 2, STATE_VERSION].includes(incoming.version));
   if (!globalSettingsLoaded) {
     globalSettingsLoaded = true;
     if (hasValid) {
@@ -1017,7 +1206,7 @@ function onGlobalSettings(rawSettings) {
         applyStoredState(next, 'settings');
       } else {
         pruneMedia();
-        // Upgrade version 1 app settings to the current state version.
+        // Upgrade older app settings to the current state version.
         if (incoming.version !== STATE_VERSION) persistState();
       }
     } else if (diskStateExisted) {
@@ -1081,6 +1270,7 @@ async function handleUseDemo(msg, action) {
   }
   const finish = (ok, message) => {
     uploadBusy = false;
+    resetIdle('demo');
     sendToPI(action, { type: 'demoDone', ok, message: message || '' });
     broadcastStatus();
   };
@@ -1090,7 +1280,7 @@ async function handleUseDemo(msg, action) {
   }
   const previous = normalizeStored(state);
   uploadBusy = true;
-  screensaverActive = false;
+  endSaverDisplay();
   stopSaverTimer();
   runtimePaused = false;
   state = normalizeStored({
@@ -1110,13 +1300,13 @@ async function handleUseDemo(msg, action) {
       finish(false, 'The demo switch was interrupted. Try again.');
     } else {
       state = normalizeStored({ ...previous, saver: { ...previous.saver, running: false } });
-      screensaverActive = false;
+      endSaverDisplay();
       persistState();
       finish(false, result.message || 'Could not load the demo GIF.');
     }
   } catch (err) {
     state = normalizeStored({ ...previous, saver: { ...previous.saver, running: false } });
-    screensaverActive = false;
+    endSaverDisplay();
     persistState();
     finish(false, 'Could not load the demo GIF.');
   } finally {
@@ -1172,6 +1362,7 @@ function handleUploadStart(msg, action) {
 function abortUpload(message) {
   const job = upload;
   upload = null;
+  refreshIdleTimer('upload-abort');
   if (job) sendToPI(job.action, { type: 'uploadDone', uploadId: job.id, ok: false, message });
   broadcastStatus();
 }
@@ -1223,6 +1414,7 @@ function handleUploadEnd(msg, action) {
     // Clear the busy flag before the terminal reply so the status that follows
     // uploadDone already shows the panel unlocked.
     uploadBusy = false;
+    resetIdle('upload-end');
     sendToPI(job.action, {
       type: 'uploadDone',
       uploadId: job.id,
@@ -1255,10 +1447,12 @@ async function finishPlaylistUpload(job, buffer) {
   }
   const item = { id, name: job.name, ...meta };
   // Render the file once before saving it. Rejected files never touch the disk,
-  // and no saved playlist file exists outside the state keep-set.
+  // and no saved playlist file exists outside the state keep-set. Use the
+  // full-panel image option here so the cache check matches partial-coverage
+  // playback; a file that passes this check can never fail and be removed later.
   try {
     const cfg = computeDeckConfig();
-    await buildMediaFrames(buffer, state.options, { cols: cfg.cols, rows: cfg.rows, tileSize: cfg.tileSize }, {});
+    await buildMediaFrames(buffer, state.options, { cols: cfg.cols, rows: cfg.rows, tileSize: cfg.tileSize }, {}, { panelImage: true });
   } catch (err) {
     return fail(humanizeError(err));
   }
@@ -1283,6 +1477,7 @@ async function finishPlaylistUpload(job, buffer) {
     saver: { ...state.saver, items: [...state.saver.items, item] },
   });
   persistState();
+  resetIdle('playlist-add');
   return { ok: true, message: '' };
 }
 
@@ -1310,7 +1505,7 @@ async function finishUpload(job) {
   }
 
   const previous = normalizeStored(state);
-  screensaverActive = false;
+  endSaverDisplay();
   stopSaverTimer();
   state = normalizeStored({
     ...state,
@@ -1330,37 +1525,46 @@ async function finishUpload(job) {
   const stillCurrent = state.gifId === gifId;
   if (stillCurrent) {
     state = normalizeStored({ ...previous, saver: { ...previous.saver, running: false } });
-    screensaverActive = false;
+    endSaverDisplay();
     persistState();
   }
   try { if (state.gifId !== gifId && fs.existsSync(file)) fs.unlinkSync(file); } catch (_) { /* ignore */ }
   return fail(result.message || 'Could not prepare this GIF.');
 }
 
-function handleStartScreensaver(action) {
+function startScreensaver(source) {
   if (upload || uploadBusy) {
-    replyError(action, 'Wait for the current file to finish first.');
-    return;
+    return { ok: false, retry: true, message: 'Wait for the current file to finish first.' };
   }
-  if (screensaverActive) {
-    replyStatus(action);
-    return;
-  }
+  if (screensaverActive) return { ok: true, already: true };
   if (!state.saver.items.length) {
-    replyError(action, 'Add at least one GIF or image to the playlist first.');
-    return;
+    return { ok: false, message: 'Add at least one GIF or image to the playlist first.' };
   }
   const first = firstAvailableSaverIndex(0);
   if (first < 0) {
-    replyError(action, 'The playlist files are missing. Add them again.');
-    return;
+    return { ok: false, message: 'The playlist files are missing. Add them again.' };
   }
   state.saver.running = true;
   persistState();
   screensaverActive = true;
   runtimePaused = false;
   saverIndex = first;
+  // A deck key that starts the screen saver is the first of the two presses
+  // that stop it. Panel and idle starts need two later presses.
+  saverPresses = source === 'deck' ? 1 : 0;
+  saverPressLockedUntil = source === 'deck' ? Date.now() + START_PRESS_LOCK_MS : 0;
+  lastBackgroundAt = 0;
+  stopIdleTimer();
+  registerSaverDevicesForActive();
+  log(`Screensaver started (${source || 'panel'})`);
   void rebuild('screensaver-start');
+  return { ok: true };
+}
+
+function handleStartScreensaver(action) {
+  const result = startScreensaver('panel');
+  if (!result.ok) replyError(action, result.message);
+  else if (result.already) replyStatus(action);
 }
 
 function handleStopScreensaver(action) {
@@ -1373,21 +1577,54 @@ function handleStopScreensaver(action) {
 
 function handleSetSaverOptions(msg, action) {
   const p = msg.payload || {};
-  const sec = Number(p.intervalSec);
-  if (!SAVER_INTERVALS_SEC.includes(sec)) {
-    replyError(action, 'Choose a screensaver time of 30 seconds, 1 minute, 2 minutes, or 5 minutes.');
-    return;
-  }
-  if (state.saver.intervalSec === sec) {
+  const hasInterval = 'intervalSec' in p;
+  const hasIdle = 'idleMinutes' in p;
+  const hasAuto = 'autoStart' in p;
+  if (!hasInterval && !hasIdle && !hasAuto) {
     replyStatus(action);
     return;
   }
-  state.saver.intervalSec = sec;
+  let intervalSec = state.saver.intervalSec;
+  let idleMinutes = state.saver.idleMinutes;
+  let autoStart = state.saver.autoStart;
+  if (hasInterval) {
+    const sec = Number(p.intervalSec);
+    if (!SAVER_INTERVALS_SEC.includes(sec)) {
+      replyError(action, 'Choose a screensaver time of 30 seconds, 1 minute, 2 minutes, or 5 minutes.');
+      return;
+    }
+    intervalSec = sec;
+  }
+  if (hasIdle) {
+    const minutes = Number(p.idleMinutes);
+    if (!SAVER_IDLE_MINUTES.includes(minutes)) {
+      replyError(action, 'Choose an idle time from 1 to 5 minutes.');
+      return;
+    }
+    idleMinutes = minutes;
+  }
+  if (hasAuto) {
+    if (typeof p.autoStart !== 'boolean') {
+      replyError(action, 'Auto-start must be on or off.');
+      return;
+    }
+    autoStart = p.autoStart;
+  }
+  const intervalChanged = intervalSec !== state.saver.intervalSec;
+  const idleChanged = idleMinutes !== state.saver.idleMinutes || autoStart !== state.saver.autoStart;
+  if (!intervalChanged && !idleChanged) {
+    replyStatus(action);
+    return;
+  }
+  state.saver.intervalSec = intervalSec;
+  state.saver.idleMinutes = idleMinutes;
+  state.saver.autoStart = autoStart;
   persistState();
-  if (screensaverActive && phase === 'ready') {
+  if (intervalChanged && screensaverActive && phase === 'ready') {
     saverDueAt = Date.now() + saverIntervalMs();
     scheduleSaverTick();
   }
+  if (idleChanged) resetIdle('saver-options');
   broadcastStatus();
 }
 
@@ -1424,6 +1661,7 @@ function handleRemoveSaverItem(msg, action) {
   state = normalizeStored(state);
   persistState();
   pruneMedia();
+  refreshIdleTimer('playlist-edit');
   broadcastStatus();
 }
 
@@ -1474,6 +1712,8 @@ function handlePiMessage(msg) {
   }
   const action = msg.action || TILE_UUID;
   const payload = msg.payload && typeof msg.payload === 'object' ? msg.payload : {};
+  // Panel polling (getStatus) must not keep resetting the idle timer.
+  if (payload.type !== 'getStatus') resetIdle('panel');
   switch (payload.type) {
     case 'getStatus':
       replyStatus(action);
@@ -1550,6 +1790,39 @@ function tileSizeFromPayload(payload) {
   return Math.max(LIMITS.minTile, Math.min(LIMITS.maxTile, size));
 }
 
+function handleSaverPress(source) {
+  if (!screensaverActive) return false;
+  const now = Date.now();
+  if (now < saverPressLockedUntil) return false;
+  saverPressLockedUntil = now + PRESS_DEDUPE_MS;
+  saverPresses += 1;
+  if (saverPresses >= SAVER_PRESSES_TO_STOP) {
+    log(`Screensaver stop press (${source})`);
+    stopScreensaverInternal('screensaver-wake');
+    return true;
+  }
+  log(`Screensaver press ${saverPresses}/${SAVER_PRESSES_TO_STOP} (${source})`);
+  // One physical press can send stopBackground, keyUpCord and keyUp. The
+  // dedupe window counts it once. The host may hide the background on the
+  // first press, so show the current screen again until the second press.
+  if (frameSet && phase === 'ready') paintAll(currentFrameIndex, { force: true });
+  broadcastStatus();
+  return true;
+}
+
+function onUnregistrationScreenSaverEvent(msg) {
+  if (msg && msg.device && !isOurDeckMsg(msg)) return;
+  saverBlocked = true;
+  registeredDevices.clear();
+  log('Host gave screen saver control to another plugin');
+  if (screensaverActive) {
+    stopScreensaverInternal('screensaver-unregistered');
+  } else {
+    refreshIdleTimer('unregistered');
+    broadcastStatus();
+  }
+}
+
 function syncDeck(newInstance) {
   const cfg = computeDeckConfig();
   if (!frameSet) {
@@ -1565,9 +1838,25 @@ function syncDeck(newInstance) {
     if (newInstance) paintOrSplash(newInstance);
     return;
   }
-  if (newInstance) paintOrSplash(newInstance);
+  if (screensaverActive) {
+    if (saverNeedsBackground()) {
+      const currentFrame = frameSet.frames[currentFrameIndex];
+      if (!currentFrame || !currentFrame.panelImage) {
+        // Coverage became partial after this item was built (or a cache without
+        // panel images is still loaded). Rebuild the item with panel images.
+        void rebuild('screensaver-background');
+        return;
+      }
+      paintAll(currentFrameIndex, { force: !!newInstance });
+    } else {
+      stopBackgroundAll();
+      if (newInstance) paintOrSplash(newInstance);
+    }
+  } else if (newInstance) {
+    paintOrSplash(newInstance);
+  }
   if (hasPlayableInstances()) {
-    if (!runtimePaused && !playTimer) startPlayback(false);
+    if (!runtimePaused && !playTimer && frameSet.frames.length > 1) startPlayback(false);
     else if (runtimePaused) paintAll(currentFrameIndex);
     if (screensaverActive && !saverTimer) scheduleSaverTick();
   } else {
@@ -1600,7 +1889,9 @@ function onWillAppear(msg) {
   };
   instances.set(inst.context, inst);
   if (geometryTimer) { clearTimeout(geometryTimer); geometryTimer = null; }
+  if (screensaverActive && saverNeedsBackground()) registerSaverDevice(inst.device);
   syncDeck(inst);
+  resetIdle('key-appear');
   broadcastStatus();
 }
 
@@ -1608,6 +1899,7 @@ function onWillDisappear(msg) {
   if (!msg.context) return;
   if (!instances.delete(String(msg.context))) return;
   syncDeck(null);
+  resetIdle('key-remove');
   broadcastStatus();
 }
 
@@ -1625,11 +1917,42 @@ function onMessage(raw) {
       break;
     case 'keyUp':
       if (!msg.action || msg.action === TILE_UUID) {
-        if (screensaverActive) stopScreensaverInternal('screensaver-wake');
-        else togglePause();
+        if (screensaverActive) {
+          handleSaverPress('keyUp');
+        } else {
+          resetIdle('keyUp');
+          const started = startScreensaver('deck');
+          if (!started.ok) togglePause();
+        }
       }
       break;
     case 'keyDown':
+      if (!screensaverActive) resetIdle('keyDown');
+      break;
+    case 'keyDownCord':
+      if (!screensaverActive) resetIdle('keyDownCord');
+      break;
+    case 'keyUpCord':
+      if (screensaverActive) {
+        if (isOurDeckMsg(msg)) handleSaverPress('keyUpCord');
+      } else {
+        resetIdle('keyUpCord');
+      }
+      break;
+    case 'stopBackground':
+      if (screensaverActive) {
+        if (isOurDeckMsg(msg)) handleSaverPress('stopBackground');
+      } else {
+        resetIdle('stopBackground');
+      }
+      break;
+    case 'unRegistrationScreenSaverEvent':
+      onUnregistrationScreenSaverEvent(msg);
+      break;
+    case 'lockScreen':
+      break;
+    case 'unLockScreen':
+      resetIdle('unlock-screen');
       break;
     case 'didReceiveSettings':
       break;
@@ -1640,6 +1963,10 @@ function onMessage(raw) {
       registerDevice(msg.device, msg.deviceInfo);
       break;
     case 'deviceDidDisconnect':
+      if (msg.device) {
+        registeredDevices.delete(String(msg.device));
+        backgroundDevices.delete(String(msg.device));
+      }
       break;
     case 'propertyInspectorDidAppear':
       onPropertyInspectorDidAppear(msg);
@@ -1651,6 +1978,7 @@ function onMessage(raw) {
       handlePiMessage(msg);
       break;
     case 'systemDidWakeUp':
+      if (!screensaverActive) resetIdle('system-wake');
       if (frameSet && phase === 'ready' && !runtimePaused) {
         frameDueAt = Date.now() + frameSet.frames[currentFrameIndex].delayMs;
         scheduleTick();
@@ -1674,6 +2002,8 @@ function shutdown() {
   shuttingDown = true;
   stopTimer();
   stopSaverTimer();
+  stopIdleTimer();
+  stopBackgroundAll();
   if (geometryTimer) clearTimeout(geometryTimer);
   if (buildHandle) buildHandle.cancelled = true;
   try { if (ws) ws.close(); } catch (_) { /* ignore */ }
@@ -1704,6 +2034,7 @@ function start() {
     saveDiskState(state);
     diskUpgraded = false;
   }
+  lastActivityAt = Date.now();
   pruneGifs(state.gifId);
   if (state.saver.running) {
     const first = firstAvailableSaverIndex(0);

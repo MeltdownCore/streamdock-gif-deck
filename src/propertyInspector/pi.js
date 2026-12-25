@@ -40,7 +40,7 @@ function initElements() {
     'headerSub', 'tabSingle', 'tabSaver', 'saverTabDot', 'panelSingle', 'panelSaver', 'footerHint',
     'saverStatePill', 'saverStatusMain', 'saverStatusSub', 'saverInterval', 'saverToggleBtn',
     'saverCount', 'saverEmpty', 'saverList', 'saverAddBtn', 'saverAddBtnText', 'saverFileInput',
-    'saverProgress', 'saverProgressBar', 'saverProgressText',
+    'saverProgress', 'saverProgressBar', 'saverProgressText', 'saverAutoStart', 'saverIdle',
   ].forEach((id) => { els[id] = $(id); });
 }
 
@@ -434,8 +434,8 @@ function applyStatus(status) {
     hint.classList.remove('hidden', 'ok');
     if (cov.total === 15) {
       hint.innerHTML = '<b>' + missing + ' ' + (missing === 1 ? 'key is' : 'keys are') + ' still empty.</b> ' +
-        'Fast setup: in Stream Controller open <b>Settings → Scenes</b>, choose <b>Import Scene</b>, ' +
-        'and pick <b>GIF Deck.streamDockProfile</b>. You can also drag <b>Full Deck GIF</b> onto the empty keys.';
+        'The screensaver fills all 15 keys with a full-deck background. For the main GIF, open <b>Settings → Scenes</b>, ' +
+        'choose <b>Import Scene</b>, and pick <b>GIF Deck.streamDockProfile</b>, or drag <b>Full Deck GIF</b> onto the empty keys.';
     } else {
       hint.innerHTML = '<b>' + missing + ' ' + (missing === 1 ? 'key is' : 'keys are') + ' still empty.</b> ' +
         'Drag <b>Full Deck GIF</b> onto every key to complete the picture.';
@@ -481,6 +481,9 @@ function applyStatus(status) {
   els.gapsCheck.checked = opts.gaps !== false;
   const intervalSec = INTERVAL_SECS.includes(Number(ss.intervalSec)) ? Number(ss.intervalSec) : 60;
   if (document.activeElement !== els.saverInterval) els.saverInterval.value = String(intervalSec);
+  els.saverAutoStart.checked = ss.autoStart !== false;
+  const idleMinutes = [1, 2, 3, 4, 5].includes(Number(ss.idleMinutes)) ? Number(ss.idleMinutes) : 2;
+  if (document.activeElement !== els.saverIdle) els.saverIdle.value = String(idleMinutes);
   if (!demoBusy && !localUpload) {
     els.pauseBtn.textContent = status.paused ? 'Resume' : 'Pause';
     els.pauseBtn.setAttribute('aria-pressed', status.paused ? 'true' : 'false');
@@ -521,6 +524,9 @@ function refreshUI() {
   // Screensaver tab controls
   els.saverAddBtn.disabled = editLocked || items.length >= maxItems;
   els.saverInterval.disabled = editLocked;
+  const autoStartOn = ss.autoStart !== false;
+  els.saverAutoStart.disabled = editLocked;
+  els.saverIdle.disabled = editLocked || !autoStartOn;
   const switching = !!localUpload || demoBusy;
   els.saverToggleBtn.disabled = saverActive
     ? (!connected || switching)
@@ -544,19 +550,22 @@ function refreshUI() {
   const intervalText = intervalLabel(ss.intervalSec);
   let mainText = 'Screensaver is off';
   let subText = '';
+  const stopHint = Number(ss.pressCount) >= 1
+    ? 'Press any deck key once more to stop.'
+    : 'Press any deck key twice to stop.';
   if (saverActive) {
     if (current) {
       if (s.phase === 'loading') {
         mainText = 'Loading screensaver item…';
-        subText = 'Item ' + (idx + 1) + ' of ' + items.length + ': ' + current.name;
+        subText = 'Item ' + (idx + 1) + ' of ' + items.length + ': ' + current.name + ' · ' + stopHint;
       } else {
         mainText = 'Screensaver is on';
         subText = 'Item ' + (idx + 1) + ' of ' + items.length + ': ' + current.name +
-          ' · next in ' + formatCountdown(ss.nextChangeMs);
+          ' · next in ' + formatCountdown(ss.nextChangeMs) + ' · ' + stopHint;
       }
     } else {
       mainText = 'Screensaver is starting…';
-      subText = items.length ? 'Item 1 of ' + items.length : '';
+      subText = items.length ? 'Item 1 of ' + items.length + ' · ' + stopHint : '';
     }
   } else if (!items.length) {
     subText = 'Add GIFs or images, then press Start.';
@@ -565,8 +574,16 @@ function refreshUI() {
   } else if (s.phase === 'loading' && !localUpload && !demoBusy) {
     subText = 'Preparing the main GIF…';
   } else {
+    const shownMinutes = [1, 2, 3, 4, 5].includes(Number(ss.idleMinutes)) ? Number(ss.idleMinutes) : 2;
+    let idleText = '';
+    if (autoStartOn) {
+      if (ss.autoStartBlocked) idleText = ' · auto-start is off until restart';
+      else idleText = ss.idleArmed && Number(ss.idleRemainingMs) > 0
+        ? ' · auto-starts in ' + formatCountdown(ss.idleRemainingMs)
+        : ' · auto-starts after ' + shownMinutes + ' min idle';
+    }
     subText = 'Ready to loop ' + items.length + ' ' + (items.length === 1 ? 'item' : 'items') +
-      ' every ' + intervalText + '. Press Start; any deck key stops it.';
+      ' every ' + intervalText + '. Press Start or any GIF key.' + idleText;
   }
   els.saverStatusMain.textContent = mainText;
   els.saverStatusSub.textContent = subText;
@@ -579,11 +596,11 @@ function refreshUI() {
   applyProgressTo(els.saverProgress, els.saverProgressBar, els.saverProgressText, prog);
 
   if (activeTab === 'saver') {
-    els.footerHint.innerHTML = '<b>Tip:</b> Press any key on the deck to stop the screensaver and return to your main GIF. The playlist loops until then.';
+    els.footerHint.innerHTML = '<b>Tip:</b> Press any GIF key to start the screensaver. Press any deck key twice to stop it. With auto-start on, the playlist starts after the idle time.';
   } else if (saverActive) {
-    els.footerHint.innerHTML = '<b>Screensaver is on.</b> Press any key on the deck to stop it and return to your main GIF.';
+    els.footerHint.innerHTML = '<b>Screensaver is on.</b> Press any deck key twice to stop it and return to your main GIF.';
   } else {
-    els.footerHint.innerHTML = '<b>Tip:</b> Press any GIF key to pause or resume. These settings apply to all 15 keys.';
+    els.footerHint.innerHTML = '<b>Tip:</b> Press any GIF key to start the screensaver, or use Pause for the main GIF. These settings apply to all 15 keys.';
   }
 }
 
@@ -857,6 +874,12 @@ function bindControls() {
     sendSaverCommand({ type: 'setSaverOptions', intervalSec: Number(els.saverInterval.value) });
   });
   els.saverToggleBtn.addEventListener('click', handleSaverToggleClick);
+  els.saverAutoStart.addEventListener('change', () => {
+    sendSaverCommand({ type: 'setSaverOptions', autoStart: !!els.saverAutoStart.checked });
+  });
+  els.saverIdle.addEventListener('change', () => {
+    sendSaverCommand({ type: 'setSaverOptions', idleMinutes: Number(els.saverIdle.value) });
+  });
 
   refreshUI();
 }

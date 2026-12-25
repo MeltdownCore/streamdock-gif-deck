@@ -114,7 +114,7 @@ function inspectImage(buffer) {
 }
 
 /** Build a one-frame tileset for a decoded image, using the GIF layout rules. */
-function buildStillFrames(image, rawOptions, layout) {
+function buildStillFrames(image, rawOptions, layout, buildOptions) {
   const options = normalizeOptions(rawOptions);
   const l = layout || {};
   const panel = buildPanel({
@@ -124,10 +124,12 @@ function buildStillFrames(image, rawOptions, layout) {
     gaps: options.gaps,
   });
   const sampler = buildSampler(panel, image.width, image.height, options.fit);
-  const { tiles, bytes } = tileRgbaFrame(image.data, image.width, sampler, panel);
+  const { tiles, bytes, panelImage } = tileRgbaFrame(image.data, image.width, sampler, panel, buildOptions);
   if (bytes > LIMITS.maxCacheBytes) {
     throw new GifError('too_much_memory', 'This image has too much detail to prepare. Try a smaller image.');
   }
+  const frame = { tiles, delayMs: 0, baseDelayMs: 0 };
+  if (panelImage) frame.panelImage = panelImage;
   return {
     kind: 'image',
     format: image.format,
@@ -136,7 +138,7 @@ function buildStillFrames(image, rawOptions, layout) {
     loopCount: null,
     frameCount: 1,
     panel,
-    frames: [{ tiles, delayMs: 0, baseDelayMs: 0 }],
+    frames: [frame],
     durationMs: 0,
     sourceBytes: Number(image.bytes) || 0,
     cacheBytes: bytes,

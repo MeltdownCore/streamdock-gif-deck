@@ -1127,22 +1127,38 @@ var require_gif_engine = __commonJS(function(exports2, module2) {
       }
     }
   }
-  function tileRgbaFrame(rgba, srcW, sampler, panel) {
+  function tileRgbaFrame(rgba, srcW, sampler, panel, buildOptions) {
     const tileCount = panel.tiles.length;
     const tiles = new Array(tileCount);
+    const wantPanel = !!(buildOptions && buildOptions.panelImage);
+    const panelRgb = wantPanel ? new Uint8Array(panel.panelW * panel.panelH * 3) : null;
     let bytes = 0;
     for (let t = 0;t < tileCount; t++) {
       const tile = panel.tiles[t];
       const rgb = new Uint8Array(tile.size * tile.size * 3);
       renderTile(rgba, srcW, sampler.cols[tile.col], sampler.rows[tile.row], tile.size, rgb);
+      if (panelRgb) {
+        const rowBytes = tile.size * 3;
+        for (let py = 0;py < tile.size; py++) {
+          const dst = ((tile.y + py) * panel.panelW + tile.x) * 3;
+          const src = py * rowBytes;
+          panelRgb.set(rgb.subarray(src, src + rowBytes), dst);
+        }
+      }
       const png = encodePngRgb(tile.size, tile.size, rgb, 6);
       const url = "data:image/png;base64," + png.toString("base64");
       bytes += url.length;
       tiles[t] = url;
     }
-    return { tiles, bytes };
+    let panelImage = "";
+    if (panelRgb) {
+      const png = encodePngRgb(panel.panelW, panel.panelH, panelRgb, 1);
+      panelImage = "data:image/png;base64," + png.toString("base64");
+      bytes += panelImage.length;
+    }
+    return { tiles, bytes, panelImage };
   }
-  async function buildFrames(buffer, rawOptions, layout, hooks) {
+  async function buildFrames(buffer, rawOptions, layout, hooks, buildOptions) {
     const options = normalizeOptions(rawOptions);
     const inspect = inspectGif(buffer);
     const { reader, width, height, frameCount } = inspect;
@@ -1161,12 +1177,15 @@ var require_gif_engine = __commonJS(function(exports2, module2) {
     for await (const composite of iterateCompositeFrames(reader, width, height, hooks)) {
       const { canvas, index, baseDelayMs } = composite;
       const delayMs = speedDelay(baseDelayMs, options.speed);
-      const { tiles, bytes } = tileRgbaFrame(canvas, width, sampler, panel);
+      const { tiles, bytes, panelImage } = tileRgbaFrame(canvas, width, sampler, panel, buildOptions);
       cacheBytes += bytes;
       if (cacheBytes > LIMITS.maxCacheBytes) {
         throw new GifError("too_much_memory", "This GIF has too much detail to prepare. Try a smaller size, fewer frames, or a shorter loop.");
       }
-      frames.push({ tiles, delayMs, baseDelayMs });
+      const frame = { tiles, delayMs, baseDelayMs };
+      if (panelImage)
+        frame.panelImage = panelImage;
+      frames.push(frame);
       durationMs += delayMs;
       processed = index + 1;
       if (hooks && hooks.onProgress)
@@ -5323,7 +5342,7 @@ var require_image_engine = __commonJS(function(exports2, module2) {
     }
     throw new GifError("not_image", "This file is not a PNG or JPEG image.");
   }
-  function buildStillFrames(image, rawOptions, layout) {
+  function buildStillFrames(image, rawOptions, layout, buildOptions) {
     const options = normalizeOptions(rawOptions);
     const l = layout || {};
     const panel = buildPanel({
@@ -5333,10 +5352,13 @@ var require_image_engine = __commonJS(function(exports2, module2) {
       gaps: options.gaps
     });
     const sampler = buildSampler(panel, image.width, image.height, options.fit);
-    const { tiles, bytes } = tileRgbaFrame(image.data, image.width, sampler, panel);
+    const { tiles, bytes, panelImage } = tileRgbaFrame(image.data, image.width, sampler, panel, buildOptions);
     if (bytes > LIMITS.maxCacheBytes) {
       throw new GifError("too_much_memory", "This image has too much detail to prepare. Try a smaller image.");
     }
+    const frame = { tiles, delayMs: 0, baseDelayMs: 0 };
+    if (panelImage)
+      frame.panelImage = panelImage;
     return {
       kind: "image",
       format: image.format,
@@ -5345,7 +5367,7 @@ var require_image_engine = __commonJS(function(exports2, module2) {
       loopCount: null,
       frameCount: 1,
       panel,
-      frames: [{ tiles, delayMs: 0, baseDelayMs: 0 }],
+      frames: [frame],
       durationMs: 0,
       sourceBytes: Number(image.bytes) || 0,
       cacheBytes: bytes,
@@ -5376,8 +5398,8 @@ var {
   buildFrames
 } = require_gif_engine();
 var { detectMediaFormat, inspectImage, buildStillFrames } = require_image_engine();
-var VERSION = "1.1.0";
-var STATE_VERSION = 2;
+var VERSION = "1.2.0";
+var STATE_VERSION = 3;
 var TILE_UUID = "com.freebuff.streamdock.gifdeck.tile";
 var FALLBACK_PLUGIN_UUID = "com.freebuff.streamdock.gifdeck";
 var DEMO_NAME = "Demo animation";
@@ -5387,6 +5409,12 @@ var STALE_UPLOAD_MS = 120000;
 var MAX_SAVER_ITEMS = 200;
 var SAVER_INTERVALS_SEC = Object.freeze([30, 60, 120, 300]);
 var DEFAULT_SAVER_INTERVAL_SEC = 60;
+var SAVER_IDLE_MINUTES = Object.freeze([1, 2, 3, 4, 5]);
+var DEFAULT_SAVER_IDLE_MINUTES = 2;
+var SAVER_PRESSES_TO_STOP = 2;
+var PRESS_DEDUPE_MS = 250;
+var START_PRESS_LOCK_MS = 350;
+var BACKGROUND_MIN_INTERVAL_MS = 50;
 var MEDIA_EXT = Object.freeze({ gif: "gif", png: "png", jpeg: "jpg" });
 var PLUGIN_ROOT = process.env.GIFDECK_PLUGIN_ROOT ? path.resolve(process.env.GIFDECK_PLUGIN_ROOT) : path.resolve(__dirname, "..");
 var LOG_DIR = path.join(PLUGIN_ROOT, "plugin", "log");
@@ -5487,7 +5515,13 @@ function freshState() {
     gifName: DEMO_NAME,
     gifSize: 0,
     options: { fit: "fill", gaps: true, speed: 1 },
-    saver: { running: false, intervalSec: DEFAULT_SAVER_INTERVAL_SEC, items: [] }
+    saver: {
+      running: false,
+      intervalSec: DEFAULT_SAVER_INTERVAL_SEC,
+      autoStart: true,
+      idleMinutes: DEFAULT_SAVER_IDLE_MINUTES,
+      items: []
+    }
   };
 }
 function normalizeMediaItem(input) {
@@ -5518,6 +5552,9 @@ function normalizeSaver(input) {
   const src = input && typeof input === "object" ? input : {};
   const interval = Number(src.intervalSec);
   const intervalSec = SAVER_INTERVALS_SEC.includes(interval) ? interval : DEFAULT_SAVER_INTERVAL_SEC;
+  const idle = Number(src.idleMinutes);
+  const idleMinutes = SAVER_IDLE_MINUTES.includes(idle) ? idle : DEFAULT_SAVER_IDLE_MINUTES;
+  const autoStart = src.autoStart === undefined ? true : !!src.autoStart;
   const items = [];
   const seen = new Set;
   if (Array.isArray(src.items)) {
@@ -5531,7 +5568,7 @@ function normalizeSaver(input) {
         break;
     }
   }
-  return { running: !!src.running && items.length > 0, intervalSec, items };
+  return { running: !!src.running && items.length > 0, intervalSec, autoStart, idleMinutes, items };
 }
 function normalizeStored(input) {
   const out = freshState();
@@ -5559,7 +5596,7 @@ function saveDiskState(snapshot) {
 function loadDiskState() {
   try {
     const parsed = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
-    if (parsed && (parsed.version === 1 || parsed.version === STATE_VERSION)) {
+    if (parsed && [1, 2, STATE_VERSION].includes(parsed.version)) {
       return { state: normalizeStored(parsed), migrated: parsed.version !== STATE_VERSION };
     }
   } catch (_) {}
@@ -5593,6 +5630,14 @@ var screensaverActive = false;
 var saverIndex = 0;
 var saverTimer = null;
 var saverDueAt = 0;
+var saverPresses = 0;
+var saverPressLockedUntil = 0;
+var lastBackgroundAt = 0;
+var saverBlocked = false;
+var backgroundDevices = new Set;
+var registeredDevices = new Set;
+var lastActivityAt = Date.now();
+var idleTimer = null;
 var buildSeq = 0;
 var buildHandle = null;
 var buildProgress = 0;
@@ -5738,6 +5783,15 @@ function buildStatus() {
       active: saverOn,
       running: !!saver.running,
       intervalSec: saver.intervalSec,
+      autoStart: !!saver.autoStart,
+      autoStartBlocked: !!saverBlocked,
+      idleMinutes: saver.idleMinutes,
+      idleMinutesChoices: [...SAVER_IDLE_MINUTES],
+      idleArmed: !screensaverActive && !!idleTimer,
+      idleRemainingMs: !screensaverActive && saver.autoStart && idleTimer ? Math.max(0, lastActivityAt + idleTimeoutMs() - Date.now()) : 0,
+      pressCount: saverOn ? saverPresses : 0,
+      pressesToStop: SAVER_PRESSES_TO_STOP,
+      fullDeckBackground: saverOn && saverNeedsBackground(),
       items: saver.items.map((it) => ({
         id: it.id,
         name: it.name,
@@ -5843,9 +5897,11 @@ function paintContext(inst, frameIdx) {
   sendImage(inst.context, image);
   return true;
 }
-function paintAll(frameIdx) {
+function paintAll(frameIdx, opts) {
   if (!frameSet)
     return;
+  if (screensaverActive)
+    sendBackgroundFrame(frameIdx, !!(opts && opts.force));
   for (const inst of instances.values())
     paintContext(inst, frameIdx);
 }
@@ -5895,12 +5951,12 @@ function tick() {
   }
   scheduleTick();
 }
-function startPlayback(paint) {
+function startPlayback(paint, opts) {
   stopTimer();
   if (!frameSet || phase !== "ready" || runtimePaused || !hasPlayableInstances())
     return;
   if (paint !== false)
-    paintAll(currentFrameIndex);
+    paintAll(currentFrameIndex, opts);
   if (frameSet.frames.length <= 1)
     return;
   frameDueAt = Date.now() + frameSet.frames[currentFrameIndex].delayMs;
@@ -5970,6 +6026,87 @@ function saverFile(item) {
 }
 function hasPlayableSaverItems() {
   return state.saver.items.some((item) => fs.existsSync(saverFile(item)));
+}
+function hasKeypadInstances() {
+  for (const inst of instances.values())
+    if (inst.isKeypad)
+      return true;
+  return false;
+}
+function saverDeviceIds() {
+  const ids = new Set;
+  for (const inst of instances.values()) {
+    if (inst.isKeypad && inst.device)
+      ids.add(inst.device);
+  }
+  return [...ids];
+}
+function saverNeedsBackground() {
+  if (!screensaverActive)
+    return false;
+  const cfg = computeDeckConfig();
+  const cov = computeCoverage(cfg);
+  return cov.used < cov.total;
+}
+function isOurDeckMsg(msg) {
+  if (!msg || !msg.device)
+    return true;
+  const device = String(msg.device);
+  for (const inst of instances.values()) {
+    if (inst.isKeypad && inst.device === device)
+      return true;
+  }
+  return false;
+}
+function registerSaverDevice(device) {
+  if (!device || saverBlocked || !ws || ws.closed || registeredDevices.has(device))
+    return;
+  registeredDevices.add(device);
+  ws.send(JSON.stringify({ event: "registrationScreenSaverEvent", device, context: PLUGIN_UUID }));
+}
+function registerSaverDevicesForActive() {
+  if (!screensaverActive || !saverNeedsBackground())
+    return;
+  for (const device of saverDeviceIds())
+    registerSaverDevice(device);
+}
+function sendBackgroundFrame(frameIdx, force) {
+  if (!screensaverActive || !frameSet || !ws || ws.closed)
+    return false;
+  if (!saverNeedsBackground())
+    return false;
+  const frame = frameSet.frames[frameIdx];
+  if (!frame || !frame.panelImage)
+    return false;
+  const now = Date.now();
+  if (!force && now - lastBackgroundAt < BACKGROUND_MIN_INTERVAL_MS)
+    return false;
+  lastBackgroundAt = now;
+  for (const device of saverDeviceIds()) {
+    registerSaverDevice(device);
+    backgroundDevices.add(device);
+    ws.send(JSON.stringify({
+      event: "setBackground",
+      device,
+      payload: { image: frame.panelImage, clearIcon: true }
+    }));
+  }
+  return true;
+}
+function stopBackgroundAll() {
+  if (ws && !ws.closed) {
+    for (const device of backgroundDevices) {
+      ws.send(JSON.stringify({ event: "stopBackground", device, payload: { clearIcon: true } }));
+    }
+  }
+  backgroundDevices.clear();
+  lastBackgroundAt = 0;
+}
+function endSaverDisplay() {
+  screensaverActive = false;
+  saverPresses = 0;
+  saverPressLockedUntil = 0;
+  stopBackgroundAll();
 }
 function firstAvailableSaverIndex(start) {
   const items = state.saver.items;
@@ -6069,13 +6206,13 @@ function inspectPlaylistMedia(buffer) {
     size: buffer.length
   };
 }
-async function buildMediaFrames(buffer, options, layout, hooks) {
+async function buildMediaFrames(buffer, options, layout, hooks, buildOptions) {
   const format = detectMediaFormat(buffer);
   if (format === "gif")
-    return buildFrames(buffer, options, layout, hooks);
+    return buildFrames(buffer, options, layout, hooks, buildOptions);
   if (format === "png" || format === "jpeg") {
     const image = inspectImage(buffer);
-    const result = buildStillFrames(image, options, layout);
+    const result = buildStillFrames(image, options, layout, buildOptions);
     result.sourceBytes = buffer.length;
     if (hooks && hooks.onProgress)
       hooks.onProgress(1);
@@ -6094,6 +6231,61 @@ function stopSaverTimer() {
     clearTimeout(saverTimer);
     saverTimer = null;
   }
+}
+function idleTestOverrideMs() {
+  const override = Number(process.env.GIFDECK_TEST_IDLE_MS);
+  if (Number.isFinite(override) && override >= 100)
+    return Math.floor(override);
+  return 0;
+}
+function idleTimeoutMs() {
+  return idleTestOverrideMs() || state.saver.idleMinutes * 60000;
+}
+function stopIdleTimer() {
+  if (idleTimer) {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+}
+function canAutoStartNow() {
+  return !!state.saver.autoStart && !screensaverActive && !saverBlocked && !shuttingDown && state.saver.items.length > 0 && hasPlayableSaverItems() && hasKeypadInstances();
+}
+function refreshIdleTimer(reason) {
+  stopIdleTimer();
+  if (!canAutoStartNow())
+    return;
+  if (phase !== "ready" && phase !== "error")
+    return;
+  if (upload || uploadBusy)
+    return;
+  const wait = Math.max(0, lastActivityAt + idleTimeoutMs() - Date.now());
+  idleTimer = setTimeout(idleTick, wait);
+}
+function idleTick() {
+  idleTimer = null;
+  if (screensaverActive || shuttingDown)
+    return;
+  if (!canAutoStartNow())
+    return;
+  if (phase !== "ready" && phase !== "error") {
+    refreshIdleTimer("idle-wait");
+    return;
+  }
+  if (upload || uploadBusy) {
+    idleTimer = setTimeout(idleTick, 500);
+    return;
+  }
+  if (Date.now() + 2 < lastActivityAt + idleTimeoutMs()) {
+    refreshIdleTimer("idle-early");
+    return;
+  }
+  const result = startScreensaver("idle");
+  if (!result.ok && result.retry && canAutoStartNow())
+    idleTimer = setTimeout(idleTick, 500);
+}
+function resetIdle(reason) {
+  lastActivityAt = Date.now();
+  refreshIdleTimer(reason || "activity");
 }
 function scheduleSaverTick() {
   stopSaverTimer();
@@ -6135,17 +6327,21 @@ function advanceSaver() {
 }
 function stopScreensaverInternal(reason) {
   const wasActive = screensaverActive;
-  screensaverActive = false;
+  endSaverDisplay();
   stopSaverTimer();
+  stopIdleTimer();
   runtimePaused = false;
   if (state.saver.running) {
     state = normalizeStored({ ...state, saver: { ...state.saver, running: false } });
     persistState();
   }
-  if (wasActive)
+  if (wasActive) {
+    lastActivityAt = Date.now();
     rebuild(reason || "screensaver-stop");
-  else
+  } else {
     broadcastStatus();
+  }
+  refreshIdleTimer(reason || "screensaver-stop");
 }
 function scheduleGeometryRebuild(delay) {
   if (phase === "loading") {
@@ -6203,7 +6399,7 @@ async function rebuild(reason) {
         saverIndex = source.itemIndex;
         showingSaver = true;
       } else {
-        screensaverActive = false;
+        endSaverDisplay();
         if (state.saver.running) {
           state.saver.running = false;
           persistState();
@@ -6226,7 +6422,7 @@ async function rebuild(reason) {
         }
       },
       isCancelled: () => handle.cancelled || seq !== buildSeq
-    });
+    }, { panelImage: showingSaver && saverNeedsBackground() });
     if (seq !== buildSeq || handle.cancelled) {
       return { ok: false, cancelled: true, message: "Cancelled" };
     }
@@ -6255,12 +6451,18 @@ async function rebuild(reason) {
       deferTimers = true;
       scheduleGeometryRebuild(0);
     } else if (!runtimePaused) {
-      startPlayback(true);
+      startPlayback(true, { force: showingSaver });
     } else {
       paintAll(currentFrameIndex);
     }
-    if (showingSaver && !deferTimers)
-      scheduleSaverTick();
+    if (showingSaver) {
+      stopIdleTimer();
+      registerSaverDevicesForActive();
+      if (!deferTimers)
+        scheduleSaverTick();
+    } else {
+      refreshIdleTimer("rebuild");
+    }
     broadcastStatus();
     const label = showingSaver ? `Screensaver ${saverIndex + 1}/${state.saver.items.length}: ${activeMeta.name}` : activeMeta.name;
     log(`Ready: ${label} (${result.kind === "image" ? "image" : "GIF"} ${result.width}x${result.height}, ` + `${result.frames.length} ${result.frames.length === 1 ? "frame" : "frames"}, ` + `${result.panel.cols}x${result.panel.rows} keys at ${result.panel.tileSize}px, ` + `${result.kind === "image" ? "still" : `${Math.round(result.durationMs)} ms loop`}, ` + `${formatBytes(result.cacheBytes)} cached)`);
@@ -6296,7 +6498,7 @@ async function rebuild(reason) {
           return { ok: false, message: lastError };
         }
       }
-      screensaverActive = false;
+      endSaverDisplay();
       stopSaverTimer();
       if (state.saver.running) {
         state = normalizeStored({ ...state, saver: { ...state.saver, running: false } });
@@ -6324,6 +6526,7 @@ async function rebuild(reason) {
       geometryRebuildPending = false;
       scheduleGeometryRebuild(0);
     }
+    refreshIdleTimer("rebuild-error");
     broadcastStatus();
     return { ok: false, message: lastError };
   }
@@ -6339,6 +6542,7 @@ function applyStoredState(next, reason) {
   state = next;
   runtimePaused = false;
   saveDiskState(state);
+  const wasActive = screensaverActive;
   const canRun = state.saver.running && hasPlayableSaverItems();
   if (canRun) {
     let idx = screensaverActive ? saverIndex : 0;
@@ -6346,8 +6550,12 @@ function applyStoredState(next, reason) {
       idx = 0;
     screensaverActive = true;
     saverIndex = idx;
+    if (!wasActive) {
+      saverPresses = 0;
+      saverPressLockedUntil = 0;
+    }
   } else {
-    screensaverActive = false;
+    endSaverDisplay();
     stopSaverTimer();
     if (state.saver.running) {
       state = normalizeStored({ ...state, saver: { ...state.saver, running: false } });
@@ -6362,7 +6570,7 @@ function applyStoredState(next, reason) {
 }
 function onGlobalSettings(rawSettings) {
   const incoming = rawSettings && typeof rawSettings === "object" ? rawSettings : null;
-  const hasValid = !!(incoming && (incoming.version === 1 || incoming.version === STATE_VERSION));
+  const hasValid = !!(incoming && [1, 2, STATE_VERSION].includes(incoming.version));
   if (!globalSettingsLoaded) {
     globalSettingsLoaded = true;
     if (hasValid) {
@@ -6433,6 +6641,7 @@ async function handleUseDemo(msg, action) {
   }
   const finish = (ok, message) => {
     uploadBusy = false;
+    resetIdle("demo");
     sendToPI(action, { type: "demoDone", ok, message: message || "" });
     broadcastStatus();
   };
@@ -6442,7 +6651,7 @@ async function handleUseDemo(msg, action) {
   }
   const previous = normalizeStored(state);
   uploadBusy = true;
-  screensaverActive = false;
+  endSaverDisplay();
   stopSaverTimer();
   runtimePaused = false;
   state = normalizeStored({
@@ -6462,13 +6671,13 @@ async function handleUseDemo(msg, action) {
       finish(false, "The demo switch was interrupted. Try again.");
     } else {
       state = normalizeStored({ ...previous, saver: { ...previous.saver, running: false } });
-      screensaverActive = false;
+      endSaverDisplay();
       persistState();
       finish(false, result.message || "Could not load the demo GIF.");
     }
   } catch (err) {
     state = normalizeStored({ ...previous, saver: { ...previous.saver, running: false } });
-    screensaverActive = false;
+    endSaverDisplay();
     persistState();
     finish(false, "Could not load the demo GIF.");
   } finally {
@@ -6524,6 +6733,7 @@ function handleUploadStart(msg, action) {
 function abortUpload(message) {
   const job = upload;
   upload = null;
+  refreshIdleTimer("upload-abort");
   if (job)
     sendToPI(job.action, { type: "uploadDone", uploadId: job.id, ok: false, message });
   broadcastStatus();
@@ -6588,6 +6798,7 @@ function handleUploadEnd(msg, action) {
       outcome = { ok: false, message: "Could not prepare this file." };
     }
     uploadBusy = false;
+    resetIdle("upload-end");
     sendToPI(job.action, {
       type: "uploadDone",
       uploadId: job.id,
@@ -6618,7 +6829,7 @@ async function finishPlaylistUpload(job, buffer) {
   const item = { id, name: job.name, ...meta };
   try {
     const cfg = computeDeckConfig();
-    await buildMediaFrames(buffer, state.options, { cols: cfg.cols, rows: cfg.rows, tileSize: cfg.tileSize }, {});
+    await buildMediaFrames(buffer, state.options, { cols: cfg.cols, rows: cfg.rows, tileSize: cfg.tileSize }, {}, { panelImage: true });
   } catch (err) {
     return fail(humanizeError(err));
   }
@@ -6641,6 +6852,7 @@ async function finishPlaylistUpload(job, buffer) {
     saver: { ...state.saver, items: [...state.saver.items, item] }
   });
   persistState();
+  resetIdle("playlist-add");
   return { ok: true, message: "" };
 }
 async function finishUpload(job) {
@@ -6666,7 +6878,7 @@ async function finishUpload(job) {
     return fail("The GIF could not be saved to disk.");
   }
   const previous = normalizeStored(state);
-  screensaverActive = false;
+  endSaverDisplay();
   stopSaverTimer();
   state = normalizeStored({
     ...state,
@@ -6685,7 +6897,7 @@ async function finishUpload(job) {
   const stillCurrent = state.gifId === gifId;
   if (stillCurrent) {
     state = normalizeStored({ ...previous, saver: { ...previous.saver, running: false } });
-    screensaverActive = false;
+    endSaverDisplay();
     persistState();
   }
   try {
@@ -6694,30 +6906,39 @@ async function finishUpload(job) {
   } catch (_) {}
   return fail(result.message || "Could not prepare this GIF.");
 }
-function handleStartScreensaver(action) {
+function startScreensaver(source) {
   if (upload || uploadBusy) {
-    replyError(action, "Wait for the current file to finish first.");
-    return;
+    return { ok: false, retry: true, message: "Wait for the current file to finish first." };
   }
-  if (screensaverActive) {
-    replyStatus(action);
-    return;
-  }
+  if (screensaverActive)
+    return { ok: true, already: true };
   if (!state.saver.items.length) {
-    replyError(action, "Add at least one GIF or image to the playlist first.");
-    return;
+    return { ok: false, message: "Add at least one GIF or image to the playlist first." };
   }
   const first = firstAvailableSaverIndex(0);
   if (first < 0) {
-    replyError(action, "The playlist files are missing. Add them again.");
-    return;
+    return { ok: false, message: "The playlist files are missing. Add them again." };
   }
   state.saver.running = true;
   persistState();
   screensaverActive = true;
   runtimePaused = false;
   saverIndex = first;
+  saverPresses = source === "deck" ? 1 : 0;
+  saverPressLockedUntil = source === "deck" ? Date.now() + START_PRESS_LOCK_MS : 0;
+  lastBackgroundAt = 0;
+  stopIdleTimer();
+  registerSaverDevicesForActive();
+  log(`Screensaver started (${source || "panel"})`);
   rebuild("screensaver-start");
+  return { ok: true };
+}
+function handleStartScreensaver(action) {
+  const result = startScreensaver("panel");
+  if (!result.ok)
+    replyError(action, result.message);
+  else if (result.already)
+    replyStatus(action);
 }
 function handleStopScreensaver(action) {
   if (!screensaverActive && !state.saver.running) {
@@ -6728,21 +6949,55 @@ function handleStopScreensaver(action) {
 }
 function handleSetSaverOptions(msg, action) {
   const p = msg.payload || {};
-  const sec = Number(p.intervalSec);
-  if (!SAVER_INTERVALS_SEC.includes(sec)) {
-    replyError(action, "Choose a screensaver time of 30 seconds, 1 minute, 2 minutes, or 5 minutes.");
-    return;
-  }
-  if (state.saver.intervalSec === sec) {
+  const hasInterval = "intervalSec" in p;
+  const hasIdle = "idleMinutes" in p;
+  const hasAuto = "autoStart" in p;
+  if (!hasInterval && !hasIdle && !hasAuto) {
     replyStatus(action);
     return;
   }
-  state.saver.intervalSec = sec;
+  let intervalSec = state.saver.intervalSec;
+  let idleMinutes = state.saver.idleMinutes;
+  let autoStart = state.saver.autoStart;
+  if (hasInterval) {
+    const sec = Number(p.intervalSec);
+    if (!SAVER_INTERVALS_SEC.includes(sec)) {
+      replyError(action, "Choose a screensaver time of 30 seconds, 1 minute, 2 minutes, or 5 minutes.");
+      return;
+    }
+    intervalSec = sec;
+  }
+  if (hasIdle) {
+    const minutes = Number(p.idleMinutes);
+    if (!SAVER_IDLE_MINUTES.includes(minutes)) {
+      replyError(action, "Choose an idle time from 1 to 5 minutes.");
+      return;
+    }
+    idleMinutes = minutes;
+  }
+  if (hasAuto) {
+    if (typeof p.autoStart !== "boolean") {
+      replyError(action, "Auto-start must be on or off.");
+      return;
+    }
+    autoStart = p.autoStart;
+  }
+  const intervalChanged = intervalSec !== state.saver.intervalSec;
+  const idleChanged = idleMinutes !== state.saver.idleMinutes || autoStart !== state.saver.autoStart;
+  if (!intervalChanged && !idleChanged) {
+    replyStatus(action);
+    return;
+  }
+  state.saver.intervalSec = intervalSec;
+  state.saver.idleMinutes = idleMinutes;
+  state.saver.autoStart = autoStart;
   persistState();
-  if (screensaverActive && phase === "ready") {
+  if (intervalChanged && screensaverActive && phase === "ready") {
     saverDueAt = Date.now() + saverIntervalMs();
     scheduleSaverTick();
   }
+  if (idleChanged)
+    resetIdle("saver-options");
   broadcastStatus();
 }
 function handleRemoveSaverItem(msg, action) {
@@ -6779,6 +7034,7 @@ function handleRemoveSaverItem(msg, action) {
   state = normalizeStored(state);
   persistState();
   pruneMedia();
+  refreshIdleTimer("playlist-edit");
   broadcastStatus();
 }
 function handleMoveSaverItem(msg, action) {
@@ -6831,6 +7087,8 @@ function handlePiMessage(msg) {
   }
   const action = msg.action || TILE_UUID;
   const payload = msg.payload && typeof msg.payload === "object" ? msg.payload : {};
+  if (payload.type !== "getStatus")
+    resetIdle("panel");
   switch (payload.type) {
     case "getStatus":
       replyStatus(action);
@@ -6904,6 +7162,38 @@ function tileSizeFromPayload(payload) {
     size = Math.min(w, h);
   return Math.max(LIMITS.minTile, Math.min(LIMITS.maxTile, size));
 }
+function handleSaverPress(source) {
+  if (!screensaverActive)
+    return false;
+  const now = Date.now();
+  if (now < saverPressLockedUntil)
+    return false;
+  saverPressLockedUntil = now + PRESS_DEDUPE_MS;
+  saverPresses += 1;
+  if (saverPresses >= SAVER_PRESSES_TO_STOP) {
+    log(`Screensaver stop press (${source})`);
+    stopScreensaverInternal("screensaver-wake");
+    return true;
+  }
+  log(`Screensaver press ${saverPresses}/${SAVER_PRESSES_TO_STOP} (${source})`);
+  if (frameSet && phase === "ready")
+    paintAll(currentFrameIndex, { force: true });
+  broadcastStatus();
+  return true;
+}
+function onUnregistrationScreenSaverEvent(msg) {
+  if (msg && msg.device && !isOurDeckMsg(msg))
+    return;
+  saverBlocked = true;
+  registeredDevices.clear();
+  log("Host gave screen saver control to another plugin");
+  if (screensaverActive) {
+    stopScreensaverInternal("screensaver-unregistered");
+  } else {
+    refreshIdleTimer("unregistered");
+    broadcastStatus();
+  }
+}
 function syncDeck(newInstance) {
   const cfg = computeDeckConfig();
   if (!frameSet) {
@@ -6922,10 +7212,24 @@ function syncDeck(newInstance) {
       paintOrSplash(newInstance);
     return;
   }
-  if (newInstance)
+  if (screensaverActive) {
+    if (saverNeedsBackground()) {
+      const currentFrame = frameSet.frames[currentFrameIndex];
+      if (!currentFrame || !currentFrame.panelImage) {
+        rebuild("screensaver-background");
+        return;
+      }
+      paintAll(currentFrameIndex, { force: !!newInstance });
+    } else {
+      stopBackgroundAll();
+      if (newInstance)
+        paintOrSplash(newInstance);
+    }
+  } else if (newInstance) {
     paintOrSplash(newInstance);
+  }
   if (hasPlayableInstances()) {
-    if (!runtimePaused && !playTimer)
+    if (!runtimePaused && !playTimer && frameSet.frames.length > 1)
       startPlayback(false);
     else if (runtimePaused)
       paintAll(currentFrameIndex);
@@ -6965,7 +7269,10 @@ function onWillAppear(msg) {
     clearTimeout(geometryTimer);
     geometryTimer = null;
   }
+  if (screensaverActive && saverNeedsBackground())
+    registerSaverDevice(inst.device);
   syncDeck(inst);
+  resetIdle("key-appear");
   broadcastStatus();
 }
 function onWillDisappear(msg) {
@@ -6974,6 +7281,7 @@ function onWillDisappear(msg) {
   if (!instances.delete(String(msg.context)))
     return;
   syncDeck(null);
+  resetIdle("key-remove");
   broadcastStatus();
 }
 function onMessage(raw) {
@@ -6994,13 +7302,47 @@ function onMessage(raw) {
       break;
     case "keyUp":
       if (!msg.action || msg.action === TILE_UUID) {
-        if (screensaverActive)
-          stopScreensaverInternal("screensaver-wake");
-        else
-          togglePause();
+        if (screensaverActive) {
+          handleSaverPress("keyUp");
+        } else {
+          resetIdle("keyUp");
+          const started = startScreensaver("deck");
+          if (!started.ok)
+            togglePause();
+        }
       }
       break;
     case "keyDown":
+      if (!screensaverActive)
+        resetIdle("keyDown");
+      break;
+    case "keyDownCord":
+      if (!screensaverActive)
+        resetIdle("keyDownCord");
+      break;
+    case "keyUpCord":
+      if (screensaverActive) {
+        if (isOurDeckMsg(msg))
+          handleSaverPress("keyUpCord");
+      } else {
+        resetIdle("keyUpCord");
+      }
+      break;
+    case "stopBackground":
+      if (screensaverActive) {
+        if (isOurDeckMsg(msg))
+          handleSaverPress("stopBackground");
+      } else {
+        resetIdle("stopBackground");
+      }
+      break;
+    case "unRegistrationScreenSaverEvent":
+      onUnregistrationScreenSaverEvent(msg);
+      break;
+    case "lockScreen":
+      break;
+    case "unLockScreen":
+      resetIdle("unlock-screen");
       break;
     case "didReceiveSettings":
       break;
@@ -7011,6 +7353,10 @@ function onMessage(raw) {
       registerDevice(msg.device, msg.deviceInfo);
       break;
     case "deviceDidDisconnect":
+      if (msg.device) {
+        registeredDevices.delete(String(msg.device));
+        backgroundDevices.delete(String(msg.device));
+      }
       break;
     case "propertyInspectorDidAppear":
       onPropertyInspectorDidAppear(msg);
@@ -7022,6 +7368,8 @@ function onMessage(raw) {
       handlePiMessage(msg);
       break;
     case "systemDidWakeUp":
+      if (!screensaverActive)
+        resetIdle("system-wake");
       if (frameSet && phase === "ready" && !runtimePaused) {
         frameDueAt = Date.now() + frameSet.frames[currentFrameIndex].delayMs;
         scheduleTick();
@@ -7042,6 +7390,8 @@ function shutdown() {
   shuttingDown = true;
   stopTimer();
   stopSaverTimer();
+  stopIdleTimer();
+  stopBackgroundAll();
   if (geometryTimer)
     clearTimeout(geometryTimer);
   if (buildHandle)
@@ -7074,6 +7424,7 @@ function start() {
     saveDiskState(state);
     diskUpgraded = false;
   }
+  lastActivityAt = Date.now();
   pruneGifs(state.gifId);
   if (state.saver.running) {
     const first = firstAvailableSaverIndex(0);
