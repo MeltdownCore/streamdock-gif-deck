@@ -25,7 +25,7 @@ const {
 } = require('./gif-engine');
 const { detectMediaFormat, inspectImage, buildStillFrames } = require('./image-engine');
 
-const VERSION = '1.2.2';
+const VERSION = '1.3.0';
 const STATE_VERSION = 3;
 const TILE_UUID = 'com.freebuff.streamdock.gifdeck.tile';
 const FALLBACK_PLUGIN_UUID = 'com.freebuff.streamdock.gifdeck';
@@ -1716,15 +1716,13 @@ function startScreensaver(source) {
   saverIndex = first;
   resetSaverPressState();
   clearTakeoverState();
-  // A deck key that starts the screen saver is the first click of a
-  // double-click. Panel and idle starts need two later clicks.
+  // Every stop needs a fresh double-click on the screensaver keys. The deck
+  // press that starts the screen saver does not count as a stop press, but
+  // the other signals from that same physical press (keyUpCord,
+  // stopBackground) must still merge into it instead of counting as one.
   if (source === 'deck') {
-    const now = Date.now();
-    saverPresses = 1;
-    lastSaverPressAt = now;
-    lastSaverSignalAt = now;
+    lastSaverSignalAt = Date.now();
     lastSaverSignalSource = 'keyUp';
-    scheduleSaverPressReset();
   }
   stopIdleTimer();
   clearRestoreState();
@@ -1981,8 +1979,10 @@ function handleSaverPress(source) {
   if (!screensaverActive) return false;
   const now = Date.now();
   // One physical press can send stopBackground, keyUpCord and keyUp. Merge
-  // different signals that arrive together. A real double-click sends the
-  // same kind of signal twice, so those two clicks are counted separately.
+  // different signals that arrive together. A double-click sends the same
+  // kind of signal twice, so those two presses are counted separately. The
+  // second press within 700 ms stops the screen saver and asks the host to
+  // return to the scene and page that were active before the switch.
   if (lastSaverSignalAt && now - lastSaverSignalAt < SIGNAL_DEDUPE_MS && source !== lastSaverSignalSource) {
     lastSaverSignalAt = now;
     return false;

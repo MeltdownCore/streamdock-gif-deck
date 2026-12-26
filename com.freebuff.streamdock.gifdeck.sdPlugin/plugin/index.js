@@ -5442,7 +5442,7 @@ var {
   buildFrames
 } = require_gif_engine();
 var { detectMediaFormat, inspectImage, buildStillFrames } = require_image_engine();
-var VERSION = "1.2.2";
+var VERSION = "1.3.0";
 var STATE_VERSION = 3;
 var TILE_UUID = "com.freebuff.streamdock.gifdeck.tile";
 var FALLBACK_PLUGIN_UUID = "com.freebuff.streamdock.gifdeck";
@@ -7153,12 +7153,8 @@ function startScreensaver(source) {
   resetSaverPressState();
   clearTakeoverState();
   if (source === "deck") {
-    const now = Date.now();
-    saverPresses = 1;
-    lastSaverPressAt = now;
-    lastSaverSignalAt = now;
+    lastSaverSignalAt = Date.now();
     lastSaverSignalSource = "keyUp";
-    scheduleSaverPressReset();
   }
   stopIdleTimer();
   clearRestoreState();

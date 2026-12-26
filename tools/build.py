@@ -38,6 +38,8 @@ PLUGIN_OUT = ROOT / PLUGIN_FOLDER
 ZIP_NAME = "GIF-Deck-Plugin.zip"
 INSTALLER_NAME = "Install-GIF-Deck.bat"
 INSTALLER_TEMPLATE = TOOLS / "install-release.bat"
+PROFILE_INSTALLER_NAME = "Install-Screensaver-Profile.ps1"
+PROFILE_INSTALLER_SOURCE = TOOLS / "install-profile.ps1"
 VERSION = json.loads((SRC / "manifest.json").read_text(encoding="utf-8"))["Version"]
 RELEASE_URL = f"https://github.com/MeltdownCore/streamdock-gif-deck/releases/download/v{VERSION}/{ZIP_NAME}"
 FIXED_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
@@ -152,6 +154,7 @@ def copy_plugin_files():
     (PLUGIN_OUT / "plugin").mkdir(parents=True)
     (PLUGIN_OUT / "propertyInspector").mkdir()
     (PLUGIN_OUT / "extras").mkdir()
+    shutil.copyfile(PROFILE_INSTALLER_SOURCE, PLUGIN_OUT / "extras" / PROFILE_INSTALLER_NAME)
 
     shutil.copyfile(SRC / "manifest.json", PLUGIN_OUT / "manifest.json")
     for name in ("index.html", "pi.css", "pi.js"):
@@ -239,6 +242,21 @@ def validate():
     check(profile_entry.get("ReadOnly") is False, "bundled profile ReadOnly must be false")
     bundled_profile = PLUGIN_OUT / TAKEOVER_PROFILE_FILE
     check(bundled_profile.exists(), "bundled profile file is missing from the plugin folder")
+    entry_installer = PLUGIN_OUT / "extras" / PROFILE_INSTALLER_NAME
+    check(entry_installer.exists(), "bundled profile installer script is missing from the plugin folder")
+    if entry_installer.exists():
+        entry_text = entry_installer.read_text(encoding="utf-8", errors="replace")
+        for needle in ("InstalledByPluginUUID", "PreconfiguredName", PLUGIN_ID, TAKEOVER_PROFILE_NAME,
+                       "Pages", "StreamDockConfig.ini", "ConvertTo-Json"):
+            check(needle in entry_text, f"profile installer script lacks {needle}")
+        check(f"$PluginUuid = '{PLUGIN_ID}'" in entry_text,
+              "profile installer plugin UUID does not match the build")
+        check(f"$SceneName = '{TAKEOVER_PROFILE_NAME}'" in entry_text,
+              "profile installer scene name does not match the build")
+        check("Set-JsonProperty $manifest 'DeviceUUID' 'CN001V3Device'" in entry_text,
+              "profile installer DeviceUUID does not match the build")
+        check("Set-JsonProperty $manifest 'DeviceModel' '20GBA9901'" in entry_text,
+              "profile installer DeviceModel does not match the build")
     for stale_copy in (RELEASE / TAKEOVER_PROFILE_FILE, RELEASE / "GIF-Deck-Screensaver.streamDockProfile"):
         check(not stale_copy.exists(), f"release must not contain a standalone screensaver profile: {stale_copy.name}")
     if bundled_profile.exists():
@@ -292,6 +310,8 @@ def validate():
             check(f"{PLUGIN_FOLDER}/manifest.json" in names, "release ZIP lacks manifest.json")
             check(f"{PLUGIN_FOLDER}/plugin/index.js" in names, "release ZIP lacks plugin/index.js")
             check(f"{PLUGIN_FOLDER}/extras/{SCENE_NAME}" in names, "release ZIP lacks the scene file")
+            check(f"{PLUGIN_FOLDER}/extras/{PROFILE_INSTALLER_NAME}" in names,
+                  "release ZIP lacks the profile installer script")
             check(f"{PLUGIN_FOLDER}/{TAKEOVER_PROFILE_FILE}" in names, "release ZIP lacks the bundled screensaver profile")
             check(not any("/log/" in n for n in names), "release ZIP must not include log files")
 
@@ -307,6 +327,12 @@ def validate():
         check("GIF Deck Screensaver.streamDockProfile" in installer,
               "installer does not mention the bundled profile")
         check("Install Profiles" in installer, "installer does not explain the Install Profiles prompt")
+        check("extras\\" + PROFILE_INSTALLER_NAME in installer,
+              "installer does not call the profile installer script")
+        check(r'Install-Screensaver-Profile.ps1" -ProfileFile "%GD_PLUGIN%\GIF Deck Screensaver.streamDockProfile"' in installer,
+              "installer does not pass the bundled profile to the profile installer")
+        check("GD_SCENE_OK" in installer, "installer does not report the profile install result")
+        check("previous scene and page" in installer, "installer does not explain the return to the previous scene and page")
         check('findstr /I /C:"Stream Controller.exe"' in installer,
               "installer running-app check missing")
         check("Stream Controller is running." in installer,
@@ -318,6 +344,13 @@ def validate():
     check('findstr /I /C:"Stream Controller.exe"' in root_installer,
           "install.bat running-app check missing")
     check("Install Profiles" in root_installer, "install.bat does not explain the Install Profiles prompt")
+    check("extras\\" + PROFILE_INSTALLER_NAME in root_installer, "install.bat does not call the profile installer script")
+    check(r'Install-Screensaver-Profile.ps1" -ProfileFile "%GD_PLUGIN%\GIF Deck Screensaver.streamDockProfile"' in root_installer,
+          "install.bat does not pass the bundled profile to the profile installer")
+    check("GD_SCENE_OK" in root_installer, "install.bat does not report the profile install result")
+    mac_installer = (ROOT / "install-mac.command").read_text(encoding="utf-8", errors="replace")
+    check("Install Profiles" in mac_installer, "install-mac.command does not explain the Install Profiles prompt")
+    check("previous scene and page" in mac_installer, "install-mac.command does not explain the return to the previous scene and page")
 
     check((PREVIEW / "device-preview.png").exists(), "preview/device-preview.png missing")
 

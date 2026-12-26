@@ -1,9 +1,9 @@
 @echo off
 setlocal EnableExtensions
-title GIF Deck 1.2.2 - Installer
+title GIF Deck 1.3.0 - Installer
 
-set "GD_VERSION=1.2.2"
-set "GD_ZIP_URL=https://github.com/MeltdownCore/streamdock-gif-deck/releases/download/v1.2.2/GIF-Deck-Plugin.zip"
+set "GD_VERSION=1.3.0"
+set "GD_ZIP_URL=https://github.com/MeltdownCore/streamdock-gif-deck/releases/download/v1.3.0/GIF-Deck-Plugin.zip"
 set "GD_LOCAL=%~dp0GIF-Deck-Plugin.zip"
 set "GD_DOWNLOAD=%TEMP%\GIF-Deck-Plugin-%GD_VERSION%.zip"
 set "GD_STAGE=%TEMP%\GIF-Deck-Install-%GD_VERSION%"
@@ -12,7 +12,7 @@ set "GD_PLUGIN=%GD_DEST%\com.freebuff.streamdock.gifdeck.sdPlugin"
 set "GD_DOWNLOADED=0"
 
 echo ============================================================
-echo  GIF Deck 1.2.2 - plugin installer for Stream Controller
+echo  GIF Deck 1.3.0 - plugin installer for Stream Controller
 echo ============================================================
 echo.
 echo This updates the GIF Deck PLUGIN. It is not a scene file.
@@ -41,8 +41,8 @@ echo Checking the local GIF-Deck-Plugin.zip ...
 call :extract_check
 if "%GD_RC%"=="0" goto use_local
 echo.
-echo The local GIF-Deck-Plugin.zip is not GIF Deck 1.2.2.
-echo It will be ignored; downloading GIF Deck 1.2.2 instead.
+echo The local GIF-Deck-Plugin.zip is not GIF Deck 1.3.0.
+echo It will be ignored; downloading GIF Deck 1.3.0 instead.
 echo.
 goto download
 
@@ -54,7 +54,7 @@ goto install
 
 :download
 if exist "%GD_DOWNLOAD%" del /f /q "%GD_DOWNLOAD%" >nul 2>&1
-echo Downloading GIF Deck 1.2.2 ...
+echo Downloading GIF Deck 1.3.0 ...
 where curl.exe >nul 2>&1
 if errorlevel 1 goto download_ps
 curl.exe -fL --retry 2 --connect-timeout 20 -o "%GD_DOWNLOAD%" "%GD_ZIP_URL%"
@@ -81,37 +81,48 @@ if not exist "%GD_DEST%" goto dest_failed
 :dest_ready
 if exist "%GD_PLUGIN%" rmdir /s /q "%GD_PLUGIN%"
 if exist "%GD_PLUGIN%" goto locked
-echo Installing GIF Deck 1.2.2 to:
+echo Installing GIF Deck 1.3.0 to:
 echo   "%GD_PLUGIN%"
 echo.
 xcopy "%GD_STAGE%\com.freebuff.streamdock.gifdeck.sdPlugin" "%GD_PLUGIN%\" /E /I /Y /Q >nul
 if errorlevel 1 goto copy_failed
 if not exist "%GD_PLUGIN%\manifest.json" goto copy_failed
 if not exist "%GD_PLUGIN%\GIF Deck Screensaver.streamDockProfile" goto copy_failed
+if not exist "%GD_PLUGIN%\extras\Install-Screensaver-Profile.ps1" goto copy_failed
 
 if "%GD_DOWNLOADED%"=="1" del /f /q "%GD_DOWNLOAD%" >nul 2>&1
 rmdir /s /q "%GD_STAGE%" >nul 2>&1
 
 echo.
-echo GIF Deck 1.2.2 is installed.
+echo Installing the 15-key screensaver scene in Stream Controller ...
+set "GD_SCENE_OK=0"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%GD_PLUGIN%\extras\Install-Screensaver-Profile.ps1" -ProfileFile "%GD_PLUGIN%\GIF Deck Screensaver.streamDockProfile"
+if not errorlevel 1 set "GD_SCENE_OK=1"
+echo.
+echo GIF Deck 1.3.0 is installed.
 echo Your saved GIF, settings and screensaver playlist are kept.
 echo.
 echo NEXT STEPS
 echo   1. Start Stream Controller again.
-echo   2. When Stream Controller asks:
-echo        "Plugin GIF Deck contains one or more preconfigured profiles..."
-echo      click "Install Profiles".
-echo      This installs the 15-key "GIF Deck Screensaver" profile used by
-echo      the one-key screen saver.
-echo   3. If you imported "GIF Deck Screensaver" from a .streamDockProfile
-echo      file earlier, delete that normal scene. It is not the bundled
-echo      plugin profile and the screen saver does not use it.
-echo   4. Add ONE "Full Deck GIF" key. While the screen saver runs it
-echo      covers all 15 keys. Double-click any deck key to stop it; it
-echo      returns after the idle time set in the panel.
+echo   2. Add ONE "Full Deck GIF" key if you do not have one yet.
+echo   3. Set the idle time on the Screensaver tab. When the deck is idle
+echo      for that time, it switches to the "GIF Deck Screensaver" scene
+echo      and plays your playlist on all 15 keys.
+echo   4. Double-click any deck key to stop the screensaver. Stream
+echo      Controller returns to your previous scene and page.
 echo.
-echo If the Install Profiles prompt does not appear, quit Stream
-echo Controller, run this installer again, then start Stream Controller.
+if "%GD_SCENE_OK%"=="1" goto scene_ok_note
+echo [WARN] Could not install the "GIF Deck Screensaver" scene.
+echo The plugin is installed, but the automatic scene switch needs this
+echo scene. Quit Stream Controller, run this installer again, and start
+echo Stream Controller.
+goto scene_note_done
+:scene_ok_note
+echo The "GIF Deck Screensaver" scene is installed in Stream Controller.
+:scene_note_done
+echo If Stream Controller still asks to install bundled profiles, click
+echo "Install Profiles". If you imported an old "GIF Deck Screensaver"
+echo scene from a .streamDockProfile file, delete that normal scene.
 echo.
 pause
 exit /b 0
@@ -140,7 +151,7 @@ pause
 exit /b 1
 
 :version_mismatch
-echo [ERROR] The downloaded package is not GIF Deck 1.2.2.
+echo [ERROR] The downloaded package is not GIF Deck 1.3.0.
 echo Run this installer again later.
 echo.
 pause

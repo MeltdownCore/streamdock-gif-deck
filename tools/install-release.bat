@@ -88,30 +88,41 @@ xcopy "%GD_STAGE%\com.freebuff.streamdock.gifdeck.sdPlugin" "%GD_PLUGIN%\" /E /I
 if errorlevel 1 goto copy_failed
 if not exist "%GD_PLUGIN%\manifest.json" goto copy_failed
 if not exist "%GD_PLUGIN%\GIF Deck Screensaver.streamDockProfile" goto copy_failed
+if not exist "%GD_PLUGIN%\extras\Install-Screensaver-Profile.ps1" goto copy_failed
 
 if "%GD_DOWNLOADED%"=="1" del /f /q "%GD_DOWNLOAD%" >nul 2>&1
 rmdir /s /q "%GD_STAGE%" >nul 2>&1
 
+echo.
+echo Installing the 15-key screensaver scene in Stream Controller ...
+set "GD_SCENE_OK=0"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%GD_PLUGIN%\extras\Install-Screensaver-Profile.ps1" -ProfileFile "%GD_PLUGIN%\GIF Deck Screensaver.streamDockProfile"
+if not errorlevel 1 set "GD_SCENE_OK=1"
 echo.
 echo GIF Deck @VERSION@ is installed.
 echo Your saved GIF, settings and screensaver playlist are kept.
 echo.
 echo NEXT STEPS
 echo   1. Start Stream Controller again.
-echo   2. When Stream Controller asks:
-echo        "Plugin GIF Deck contains one or more preconfigured profiles..."
-echo      click "Install Profiles".
-echo      This installs the 15-key "GIF Deck Screensaver" profile used by
-echo      the one-key screen saver.
-echo   3. If you imported "GIF Deck Screensaver" from a .streamDockProfile
-echo      file earlier, delete that normal scene. It is not the bundled
-echo      plugin profile and the screen saver does not use it.
-echo   4. Add ONE "Full Deck GIF" key. While the screen saver runs it
-echo      covers all 15 keys. Double-click any deck key to stop it; it
-echo      returns after the idle time set in the panel.
+echo   2. Add ONE "Full Deck GIF" key if you do not have one yet.
+echo   3. Set the idle time on the Screensaver tab. When the deck is idle
+echo      for that time, it switches to the "GIF Deck Screensaver" scene
+echo      and plays your playlist on all 15 keys.
+echo   4. Double-click any deck key to stop the screensaver. Stream
+echo      Controller returns to your previous scene and page.
 echo.
-echo If the Install Profiles prompt does not appear, quit Stream
-echo Controller, run this installer again, then start Stream Controller.
+if "%GD_SCENE_OK%"=="1" goto scene_ok_note
+echo [WARN] Could not install the "GIF Deck Screensaver" scene.
+echo The plugin is installed, but the automatic scene switch needs this
+echo scene. Quit Stream Controller, run this installer again, and start
+echo Stream Controller.
+goto scene_note_done
+:scene_ok_note
+echo The "GIF Deck Screensaver" scene is installed in Stream Controller.
+:scene_note_done
+echo If Stream Controller still asks to install bundled profiles, click
+echo "Install Profiles". If you imported an old "GIF Deck Screensaver"
+echo scene from a .streamDockProfile file, delete that normal scene.
 echo.
 pause
 exit /b 0

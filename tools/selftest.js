@@ -154,6 +154,13 @@ class MockHost {
     this.activeProfileTag = null;
     this.switchDelayMs = 0;
     this.ignoreRestoreCount = 0;
+    // Saved scene and page, like the host's profile state map. The host saves
+    // these before it switches to the plugin profile and restores them when
+    // the plugin sends a switch with an empty profile name.
+    this.userProfileTag = 'user-scene';
+    this.userPage = 0;
+    this.savedState = null;
+    this.restoredState = null;
     this.sentLog = [];
   }
 
@@ -325,6 +332,8 @@ class MockHost {
     const device = String(msg.device || 'CN001V3Device');
     if (profile === this.takeoverProfileName) {
       if (!this.profileInstalled || this.activeProfileTag) return;
+      this.savedState = { profile: this.userProfileTag, page: this.userPage };
+      this.restoredState = null;
       for (const m of this.userAppearances.values()) {
         this.send({ event: 'willDisappear', action: m.action, context: m.context, device: m.device, payload: { settings: {} } });
       }
@@ -347,6 +356,8 @@ class MockHost {
       }
       const tag = this.activeProfileTag;
       this.activeProfileTag = null;
+      const saved = this.savedState || { profile: this.userProfileTag, page: this.userPage };
+      this.restoredState = { profile: saved.profile, page: saved.page };
       for (let row = 0; row < 3; row++) {
         for (let col = 0; col < 5; col++) {
           this.send({ event: 'willDisappear', action: TILE_UUID, context: `${tag}-key-${col}-${row}`, device, payload: { settings: {} } });
@@ -784,7 +795,7 @@ async function testPiClientErrors() {
     initElements(); bindControls();
     const oneItem = [{ id: 'a', name: 'One.png', kind: 'image', format: 'png', width: 96, height: 64, frames: 1, durationMs: 0 }];
     const base = {
-      phase: 'ready', version: '1.2.2', paused: false, canPause: true, error: '', note: '', uploadBusy: false,
+      phase: 'ready', version: '1.3.0', paused: false, canPause: true, error: '', note: '', uploadBusy: false,
       coverage: { cols: 5, rows: 3, total: 15, used: 15, keys: [], missing: [] },
       gif: { name: 'Demo animation', demo: true, kind: 'gif', width: 400, height: 224, frames: 48, durationMs: 3200, bytes: 0 },
       options: { speed: 1, fit: 'fill', gaps: true },
@@ -962,7 +973,7 @@ function spawnPlugin({ pluginDir, dataDir, tmpRoot, host, saverMs, idleMs, takeo
     '-registerEvent', 'registerPlugin',
     '-info', JSON.stringify({
       application: { platform: 'windows', version: '3.10.206.1103', language: 'en' },
-      plugin: { uuid: PLUGIN_UUID, version: '1.2.2' },
+      plugin: { uuid: PLUGIN_UUID, version: '1.3.0' },
       devices: [
         { id: 'CN001V3Device', name: 'CN001V3Device', size: { columns: 5, rows: 3 }, type: 2 },
       ],
@@ -1146,7 +1157,7 @@ async function main() {
         'ready demo status', 0, 30000
       );
       checkPiRouting(host, PI_ACTION_RUN1, appearFrom, 'initial panel');
-      eq(status.version, '1.2.2', 'status version');
+      eq(status.version, '1.3.0', 'status version');
       eq(status.gif.kind, 'gif', 'demo status kind');
       eq(status.gif.format, 'gif', 'demo status format');
       eq(status.main.name, 'Demo animation', 'main name');
@@ -2167,7 +2178,7 @@ async function main() {
             (s) => s.phase === 'ready' && s.gif && s.gif.name === 'Legacy Clip.gif' && s.options.fit === 'fit' && s.options.gaps === false && s.options.speed === 1.5,
             'legacy GIF restored', appearFrom, 10000
           );
-          eq(status.version, '1.2.2', 'legacy status version');
+          eq(status.version, '1.3.0', 'legacy status version');
           eq(status.gif.demo, false, 'legacy GIF kept');
           eq(status.gif.frames, 12, 'legacy GIF frames');
           eq(status.gif.durationMs, 12 * Math.max(33, Math.round(100 / 1.5)), 'legacy speed applied');
@@ -2308,6 +2319,9 @@ async function main() {
         eq(status.screensaver.profileTakeover, 'off', 'no profile takeover before the screensaver starts');
         eq(status.screensaver.fullDeckProfile, false, 'full-deck profile flag is off before start');
 
+        // The user is on page 2 of their own scene (page index 1).
+        bgHost.userPage = 1;
+
         // Start from the panel button: the plugin asks for the bundled 15-key profile.
         let from = bgHost.log.length;
         bgHost.sendToPlugin({ type: 'startScreensaver' });
@@ -2324,6 +2338,8 @@ async function main() {
           'full-deck profile takeover ready', from, 30000
         );
         eq(status.screensaver.pressCount, 0, 'panel start needs a double-click to stop');
+        eq(bgHost.savedState && bgHost.savedState.profile, 'user-scene', 'mock host records the current scene before the switch');
+        eq(bgHost.savedState && bgHost.savedState.page, 1, 'mock host records the current page before the switch');
         eq(status.screensaver.idleArmed, false, 'idle timer stops during the screensaver');
         eq(status.screensaver.fullDeckProfile, true, 'full-deck profile is active');
         check(
@@ -2364,6 +2380,7 @@ async function main() {
         );
         eq(restoreMsg.context, PLUGIN_UUID, 'restore uses the plugin registration context');
         eq(restoreMsg.device, 'CN001V3Device', 'restore targets the deck device');
+        check(restoreMsg.payload.page === undefined, 'restore leaves the scene and page to the host-saved state');
         status = await bgHost.waitForStatus(
           (s) => s.phase === 'ready' && s.screensaver.active === false && s.gif && s.gif.demo === true &&
             s.coverage.used === 1 && s.screensaver.profileTakeover === 'off',
@@ -2371,6 +2388,8 @@ async function main() {
         );
         eq(status.screensaver.running, false, 'double-click clears running');
         eq(status.screensaver.pressCount, 0, 'press count clears after stop');
+        eq(bgHost.restoredState && bgHost.restoredState.profile, 'user-scene', 'mock host restores the recorded scene after the double-click');
+        eq(bgHost.restoredState && bgHost.restoredState.page, 1, 'mock host restores the recorded page after the double-click');
         eq(status.screensaver.fullDeckProfile, false, 'full-deck profile flag clears after stop');
         check(bgHost.sentLog.some((m) => m.event === 'willDisappear' && m.context === 'saverdeck-key-0-0'), 'the screensaver keys leave the deck');
         eq(bgHost.sentLog.filter((m) => m.event === 'willAppear' && m.context === keyCtx).length, 2, 'the user key returns after the restore');
@@ -2383,27 +2402,46 @@ async function main() {
         eq(JSON.parse(fs.readFileSync(path.join(bgDir, 'state.json'), 'utf8')).saver.running, false, 'stop saves running=false');
         check(status.screensaver.idleArmed === true && status.screensaver.idleRemainingMs > 0, 'idle timer arms again after stop');
 
-        // Start from the deck key: the start click counts as the first click of a double-click.
+        // Start from the deck key: the start click is not a stop click.
+        bgHost.userPage = 2;
         from = bgHost.log.length;
         bgHost.send({ event: 'keyUp', action: TILE_UUID, context: keyCtx, payload: {} });
-        await bgHost.waitFor(
+        await sleep(25);
+        // The same physical press can also send keyUpCord and stopBackground.
+        // They must merge into the start press and must not count as a stop press.
+        bgHost.send({ event: 'keyUpCord', device: 'CN001V3Device', payload: { coordinates: { x: 2, y: 1 }, size: { width: 144, height: 144 } }, isInMultiAction: false });
+        await sleep(15);
+        bgHost.send({ event: 'stopBackground', device: 'CN001V3Device', payload: {} });
+        const deckSwitch = await bgHost.waitFor(
           (m) => m.event === 'switchToProfile' && m.payload && m.payload.profile === 'GIF Deck Screensaver',
           'deck-click switch to the screensaver profile', from, 5000
         );
+        check(deckSwitch.payload.page === undefined, 'deck-click switch leaves the page unset so the host keeps the saved page');
         status = await bgHost.waitForStatus(
           (s) => s.phase === 'ready' && s.screensaver.active === true && s.coverage.used === 15 &&
             s.screensaver.profileTakeover === 'active',
           'deck-click started screensaver on the full deck', from, 30000
         );
-        eq(status.screensaver.pressCount, 1, 'deck start click counts as the first stop click');
-        from = bgHost.log.length;
+        eq(status.screensaver.pressCount, 0, 'deck start click and its trailing signals do not count as stop clicks');
+        eq(bgHost.savedState && bgHost.savedState.page, 2, 'mock host records the current page on a deck start');
+        // One click after the start keeps the screensaver on.
+        let deckPressFrom = bgHost.log.length;
         bgHost.send({ event: 'keyUp', action: TILE_UUID, context: 'saverdeck-key-4-0', payload: {} });
+        status = await bgHost.waitForStatus(
+          (s) => s.screensaver.active === true && s.screensaver.pressCount === 1,
+          'first click after a deck start is counted', deckPressFrom, 3000
+        );
+        eq(status.screensaver.active, true, 'one click after a deck start keeps the screensaver on');
+        await sleep(150);
+        from = bgHost.log.length;
+        bgHost.send({ event: 'keyUp', action: TILE_UUID, context: 'saverdeck-key-4-1', payload: {} });
         status = await bgHost.waitForStatus(
           (s) => s.phase === 'ready' && s.screensaver.active === false && s.gif && s.gif.demo === true &&
             s.coverage.used === 1 && s.screensaver.pressCount === 0,
-          'one more click stops a deck-started screensaver', from, 30000
+          'double-click after a deck start stops the screensaver', from, 30000
         );
-        check(bgHost.log.slice(from).some((m) => m.event === 'switchToProfile' && m.payload && m.payload.profile === ''), 'deck-start stop restores the user profile');
+        check(bgHost.log.slice(from).some((m) => m.event === 'switchToProfile' && m.payload && m.payload.profile === '' && m.payload.page === undefined), 'deck-start stop sends a plain restore for the saved scene and page');
+        eq(bgHost.restoredState && bgHost.restoredState.page, 2, 'mock host restores the recorded page after a deck start');
         await waitUntil(() => bgHost.log.slice(from).some((m) => m.event === 'setImage' && m.context === keyCtx), 6000, 'main GIF repaints after deck-start stop');
         eq(bgHost.sentLog.filter((m) => m.event === 'willAppear' && m.context === keyCtx).length, 3, 'the user key returns after the deck-start stop');
         eq(bgHost.log.slice(startFrom).filter((m) => m.event === 'setBackground' || m.event === 'stopBackground').length, 0, 'no background-layer messages in the whole one-key run');
@@ -2541,6 +2579,7 @@ async function main() {
       };
       fs.writeFileSync(path.join(idleDir, 'state.json'), JSON.stringify(idleState));
       const idleHost = new MockHost();
+      idleHost.userPage = 3;
       await idleHost.start();
       let idleChild = null;
       try {
@@ -2589,6 +2628,7 @@ async function main() {
         eq(status.screensaver.pressCount, 0, 'auto-start does not count as a click');
         eq(status.screensaver.idleArmed, false, 'idle timer stops after auto-start');
         eq(status.screensaver.idleRemainingMs, 0, 'idle countdown stops after auto-start');
+        eq(idleHost.savedState && idleHost.savedState.page, 3, 'mock host records the current page on auto-start');
         check(idleHost.log.slice(from).some((m) => m.event === 'switchToProfile' && m.payload && m.payload.profile === 'GIF Deck Screensaver'), 'auto-start switches to the full-deck screensaver profile');
         const idleRegs = idleHost.log.slice(from).filter((m) => m.event === 'registrationScreenSaverEvent');
         check(idleRegs.length >= 1, 'auto-start registers the screensaver');
@@ -2609,11 +2649,13 @@ async function main() {
           'auto-started saver restores the user profile', pressFrom, 3000
         );
         eq(restore1.device, 'CN001V3Device', 'double-click restore targets the deck device');
+        check(restore1.payload.page === undefined, 'auto-start restore leaves the scene and page to the host-saved state');
         status = await idleHost.waitForStatus(
           (s) => s.phase === 'ready' && s.screensaver.active === false && s.gif && s.gif.demo === true &&
             s.coverage.used === 1 && s.screensaver.pressCount === 0 && s.screensaver.idleArmed === true && s.screensaver.idleRemainingMs > 0,
           'auto-started saver stops by double-click and restores the user key', pressFrom, 30000
         );
+        eq(idleHost.restoredState && idleHost.restoredState.page, 3, 'mock host restores the recorded page after auto-start');
         eq(status.screensaver.running, false, 'double-click clears running after auto-start');
         eq(idleHost.sentLog.filter((m) => m.event === 'willAppear' && m.context === keyCtx).length, 2, 'double-click brings the user key back');
         check(idleHost.sentLog.some((m) => m.event === 'willDisappear' && m.context === 'saverdeck-key-0-0'), 'double-click removes the screensaver keys');

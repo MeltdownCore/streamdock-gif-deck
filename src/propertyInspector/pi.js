@@ -435,11 +435,11 @@ function applyStatus(status) {
     hint.classList.remove('hidden', 'ok');
     if (cov.total === 15) {
       hint.innerHTML = '<b>' + missing + ' ' + (missing === 1 ? 'key is' : 'keys are') + ' still empty.</b> ' +
-        'One <b>Full Deck GIF</b> key is enough: when the screensaver starts, it switches to the bundled ' +
-        '<b>GIF Deck Screensaver</b> profile to fill all 15 keys, and returns to your profile when it stops. ' +
-        'If Stream Controller asks to install the bundled profile, choose <b>Install Profiles</b>. ' +
+        'One <b>Full Deck GIF</b> key is enough: when the screensaver starts, the deck switches to the ' +
+        '<b>GIF Deck Screensaver</b> scene to fill all 15 keys, and returns to your previous scene and page when it stops. ' +
+        'If Stream Controller asks to install the bundled scene, choose <b>Install Profiles</b>. ' +
         (ss.profileTakeover === 'unavailable'
-          ? 'The profile is still not installed: reinstall or update the plugin and choose <b>Install Profiles</b> when Stream Controller asks. '
+          ? 'The scene is still not installed: reinstall or update the plugin and choose <b>Install Profiles</b> when Stream Controller asks. '
           : '') +
         'For the main GIF, import <b>GIF Deck.streamDockProfile</b> or drag <b>Full Deck GIF</b> onto the empty keys.';
     } else {
@@ -565,7 +565,7 @@ function refreshUI() {
     : ss.profileTakeover === 'active'
       ? ' · all 15 keys covered'
       : fallbackOnly
-        ? ' · full-deck profile is not installed; only GIF Deck keys show the screensaver'
+        ? ' · GIF Deck Screensaver scene is not installed; only GIF Deck keys show the screensaver'
         : '';
   if (saverActive) {
     if (current) {
@@ -611,7 +611,7 @@ function refreshUI() {
 
   const stopFooter = fallbackOnly ? 'Double-click the GIF Deck key to stop it.' : 'Double-click any deck key to stop it.';
   if (activeTab === 'saver') {
-    els.footerHint.innerHTML = '<b>Tip:</b> One <b>Full Deck GIF</b> key is enough. The screensaver takes over all 15 keys while it runs and returns to your profile when it stops. ' + stopFooter + ' With auto-start on, the playlist starts after the idle time.';
+    els.footerHint.innerHTML = '<b>Tip:</b> One <b>Full Deck GIF</b> key is enough. When the screensaver starts, the deck switches to the <b>GIF Deck Screensaver</b> scene on all 15 keys and returns to your previous scene and page when it stops. ' + stopFooter + ' With auto-start on, the playlist starts after the idle time.';
   } else if (saverActive) {
     els.footerHint.innerHTML = '<b>Screensaver is on.</b> ' + stopFooter + ' Then the main GIF returns.';
   } else {
