@@ -59,14 +59,19 @@ if [ ! -f "$PLUGIN/manifest.json" ]; then
   exit 1
 fi
 
-echo "Installed successfully."
+echo "Installed successfully. Your saved GIF, settings and playlist are kept."
 echo ""
 echo "Next steps:"
-echo "  1. Quit Stream Controller completely, including its menu-bar icon, then reopen it."
-echo "  2. Open Settings - Scenes - Import Scene and choose:"
+echo "  1. The plugin files are copied. Quit Stream Controller completely, including its"
+echo "     menu-bar icon, then reopen it."
+echo "  2. When Stream Controller asks, click Install Profiles. This installs the 15-key"
+echo "     GIF Deck Screensaver profile used by the one-key screen saver."
+echo "     If you imported GIF Deck Screensaver from a .streamDockProfile file earlier,"
+echo "     delete that normal scene; it is not the bundled plugin profile."
+echo "  3. Add ONE Full Deck GIF key. The screen saver takes over all 15 keys while it"
+echo "     runs. Double-click any deck key to stop it until the idle time passes."
+echo "  4. Optional: import this scene to fill all 15 keys for the main GIF:"
 echo "       $SCENE"
-echo "     A new scene \"GIF Deck\" will fill all 15 keys. Existing scenes are not changed."
-echo "  3. Switch to the new scene and open any GIF Deck key to choose your GIF."
 echo ""
 pause
 exit 0

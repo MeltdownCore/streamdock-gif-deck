@@ -784,7 +784,7 @@ async function testPiClientErrors() {
     initElements(); bindControls();
     const oneItem = [{ id: 'a', name: 'One.png', kind: 'image', format: 'png', width: 96, height: 64, frames: 1, durationMs: 0 }];
     const base = {
-      phase: 'ready', version: '1.2.1', paused: false, canPause: true, error: '', note: '', uploadBusy: false,
+      phase: 'ready', version: '1.2.2', paused: false, canPause: true, error: '', note: '', uploadBusy: false,
       coverage: { cols: 5, rows: 3, total: 15, used: 15, keys: [], missing: [] },
       gif: { name: 'Demo animation', demo: true, kind: 'gif', width: 400, height: 224, frames: 48, durationMs: 3200, bytes: 0 },
       options: { speed: 1, fit: 'fill', gaps: true },
@@ -962,7 +962,7 @@ function spawnPlugin({ pluginDir, dataDir, tmpRoot, host, saverMs, idleMs, takeo
     '-registerEvent', 'registerPlugin',
     '-info', JSON.stringify({
       application: { platform: 'windows', version: '3.10.206.1103', language: 'en' },
-      plugin: { uuid: PLUGIN_UUID, version: '1.2.1' },
+      plugin: { uuid: PLUGIN_UUID, version: '1.2.2' },
       devices: [
         { id: 'CN001V3Device', name: 'CN001V3Device', size: { columns: 5, rows: 3 }, type: 2 },
       ],
@@ -1146,7 +1146,7 @@ async function main() {
         'ready demo status', 0, 30000
       );
       checkPiRouting(host, PI_ACTION_RUN1, appearFrom, 'initial panel');
-      eq(status.version, '1.2.1', 'status version');
+      eq(status.version, '1.2.2', 'status version');
       eq(status.gif.kind, 'gif', 'demo status kind');
       eq(status.gif.format, 'gif', 'demo status format');
       eq(status.main.name, 'Demo animation', 'main name');
@@ -2167,7 +2167,7 @@ async function main() {
             (s) => s.phase === 'ready' && s.gif && s.gif.name === 'Legacy Clip.gif' && s.options.fit === 'fit' && s.options.gaps === false && s.options.speed === 1.5,
             'legacy GIF restored', appearFrom, 10000
           );
-          eq(status.version, '1.2.1', 'legacy status version');
+          eq(status.version, '1.2.2', 'legacy status version');
           eq(status.gif.demo, false, 'legacy GIF kept');
           eq(status.gif.frames, 12, 'legacy GIF frames');
           eq(status.gif.durationMs, 12 * Math.max(33, Math.round(100 / 1.5)), 'legacy speed applied');

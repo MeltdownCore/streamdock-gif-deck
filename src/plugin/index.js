@@ -25,7 +25,7 @@ const {
 } = require('./gif-engine');
 const { detectMediaFormat, inspectImage, buildStillFrames } = require('./image-engine');
 
-const VERSION = '1.2.1';
+const VERSION = '1.2.2';
 const STATE_VERSION = 3;
 const TILE_UUID = 'com.freebuff.streamdock.gifdeck.tile';
 const FALLBACK_PLUGIN_UUID = 'com.freebuff.streamdock.gifdeck';

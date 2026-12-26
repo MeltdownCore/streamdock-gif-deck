@@ -2,6 +2,8 @@
 
 A free Stream Dock / Stream Controller plugin that plays **one animated GIF** — or a **looping screen saver playlist of GIFs, PNGs and JPGs** — across all 15 keys (5 × 3) of the Soomfon Stream Deck **XF-CN001_2E0B Black**, and never touches the side info screen on the right. You only need **one** **Full Deck GIF** key: while the screen saver runs, it takes over all 15 keys without deleting your actions, and a **double-click** on any deck key stops it until the deck has been idle for the set time (1–5 minutes) and the screen saver returns. If the bundled profile is not installed, double-click a **Full Deck GIF** key to stop it.
 
+> **Updating from 1.2.1 or older?** The plugin update must be installed first. Running or importing `GIF Deck Screensaver.streamDockProfile` only creates a normal scene; it does not install the plugin update and does not install the bundled profile. Run `Install-GIF-Deck.bat` from the release page (Windows), restart Stream Controller, and click **Install Profiles** when asked. See *Install* and *Troubleshooting the update*.
+
 ![GIF Deck device preview](preview/device-preview.png)
 
 The preview above is built from the plugin's own rendered tiles for the bundled demo GIF.
@@ -18,7 +20,7 @@ The preview above is built from the plugin's own rendered tiles for the bundled 
 - **Key-gap aware**: the picture is laid out on a virtual 5 × 3 panel that matches the CN001 key pitch, so lines and circles continue across the gaps between keys. The same layout is used for GIF frames and still images.
 - **Two-tab control panel**: **Single GIF** for the main GIF and playback, **Screensaver** for the playlist, interval, start/stop, auto-start and idle time, countdown and live status. When the playlist is empty, pressing any GIF key pauses or resumes the main GIF as before.
 - **Remembers everything**: the main GIF, options, playlist, interval, auto-start switch, idle time and running state survive app and PC restarts. A bundled demo animation plays right after install.
-- **Included scene and bundled profile**: the optional scene file (`release/GIF Deck.streamDockProfile`, release download `GIF-Deck.streamDockProfile`) assigns the action to all 15 keys for the main GIF. The plugin also ships a bundled **GIF Deck Screensaver** profile that Stream Controller offers to install when the plugin is installed or updated; choose **Install Profiles** so the screen saver can cover all 15 keys from one tile. Importing the scene and installing the bundled profile were not exercised in the live app for this release; see *Verification status*.
+- **Included scene and bundled profile**: the optional scene file (`release/GIF Deck.streamDockProfile`, release download `GIF-Deck.streamDockProfile`) assigns the action to all 15 keys for the main GIF. The plugin also ships a bundled **GIF Deck Screensaver** profile that Stream Controller offers to install when the plugin is installed or updated; choose **Install Profiles** so the screen saver can cover all 15 keys from one tile. Since 1.2.2 the plugin ZIP is installed with `Install-GIF-Deck.bat`, and the screensaver profile is no longer published as a separate release file (running a `.streamDockProfile` file only imports a normal scene). Importing the scene and installing the bundled profile were not exercised in the live app yet; see *Verification status*.
 
 ## Requirements
 
@@ -30,26 +32,34 @@ The preview above is built from the plugin's own rendered tiles for the bundled 
 
 ## Install
 
-### Option A — run the installer (Windows)
+### Option A — Windows one-step installer (release download)
 
-1. Download or clone this repository, or download and unzip the release archive.
-2. Quit Stream Controller completely, including the tray icon.
-3. Double-click `install.bat` in the project folder. It copies the built plugin from `release\GIF-Deck-Plugin.zip` into `%APPDATA%\HotSpot\StreamDock\plugins\com.freebuff.streamdock.gifdeck.sdPlugin`.
-4. Start Stream Controller again.
+1. On the [latest release](https://github.com/MeltdownCore/streamdock-gif-deck/releases/latest), download **`Install-GIF-Deck.bat`** and double-click it. It needs no separate ZIP: it downloads the pinned `GIF-Deck-Plugin.zip` for its version, or uses a `GIF-Deck-Plugin.zip` placed next to it. If Windows asks for confirmation, choose **Run**.
+2. The installer waits until Stream Controller is fully closed (including the tray icon). Quit the app when it asks, then press any key in the installer window.
+3. It checks the package version, replaces `%APPDATA%\HotSpot\StreamDock\plugins\com.freebuff.streamdock.gifdeck.sdPlugin`, and keeps your saved GIF, settings and playlist.
+4. Start Stream Controller again. When it asks **“Plugin GIF Deck contains one or more preconfigured profiles. Do you want to install these profiles on your device?”**, click **Install Profiles**.
+5. If you imported **GIF Deck Screensaver** from a `.streamDockProfile` file before, delete that normal scene in Stream Controller. It is not the bundled profile.
 
-macOS: double-click `install-mac.command` (installs to `~/Library/Application Support/HotSpot/StreamDock/plugins`). If macOS refuses to run it, run `chmod +x install-mac.command` once in Terminal.
+**Upgrading from 1.2.1 or older:** the plugin itself must be updated. Opening or importing `GIF Deck Screensaver.streamDockProfile` only creates a normal scene; it does not install the plugin update and does not install the bundled plugin profile. Run `Install-GIF-Deck.bat` (or `install.bat` in a source checkout), start Stream Controller, and click **Install Profiles** when asked. Check that the installed `manifest.json` says `"Version": "1.2.2"` and that `plugin/log/plugin.log` starts with `Starting GIF Deck 1.2.2`.
 
-### Option B — manual install
+### Option B — installer in a source checkout
+
+1. Download or clone this repository (or the full source ZIP). Quit Stream Controller completely, including the tray icon.
+2. Double-click `install.bat` in the project folder. It installs the built plugin from `release\GIF-Deck-Plugin.zip` into `%APPDATA%\HotSpot\StreamDock\plugins\com.freebuff.streamdock.gifdeck.sdPlugin`, refuses to run while Stream Controller is open, and checks the package version first.
+3. Start Stream Controller again and click **Install Profiles** when Stream Controller asks (see step 4 above).
+
+macOS: quit Stream Controller, double-click `install-mac.command` (installs to `~/Library/Application Support/HotSpot/StreamDock/plugins`), start Stream Controller and click **Install Profiles** when asked. If macOS refuses to run it, run `chmod +x install-mac.command` once in Terminal.
+
+### Option C — manual install or update
 
 1. Quit Stream Controller completely.
-2. Extract `GIF-Deck-Plugin.zip` from the [latest release](https://github.com/MeltdownCore/streamdock-gif-deck/releases/latest) (or from `release/` in this repository) into the app's plugins folder:
+2. Download `GIF-Deck-Plugin.zip` from the [latest release](https://github.com/MeltdownCore/streamdock-gif-deck/releases/latest) (or use `release/GIF-Deck-Plugin.zip` in this repository) and extract it into the app's plugins folder:
    - Windows: `%APPDATA%\HotSpot\StreamDock\plugins`
    - macOS: `~/Library/Application Support/HotSpot/StreamDock/plugins`
-   - The result must be a folder named `com.freebuff.streamdock.gifdeck.sdPlugin` that contains `manifest.json`.
-   - The release asset named `com.freebuff.streamdock.gifdeck.sdPlugin` is the same ZIP file with a store-style name. Rename it to end in `.zip` if you want to extract it manually.
-3. Start Stream Controller and look for the **GIF Deck** category with the **Full Deck GIF** action.
+   - The result must be a folder named `com.freebuff.streamdock.gifdeck.sdPlugin` that contains `manifest.json` and `GIF Deck Screensaver.streamDockProfile`. Replace the old folder completely.
+3. Start Stream Controller and click **Install Profiles** when it asks about the plugin's preconfigured profiles.
 
-**Upgrading:** replace the plugin folder with the 1.2.1 files, then restart Stream Controller. Your saved GIF, options and playlist are kept; the settings file is upgraded automatically when needed (state version 1 or 2 → 3). On the first start after the update, Stream Controller asks: “Plugin GIF Deck contains one or more preconfigured profiles. Do you want to install these profiles on your device?” Choose **Install Profiles**. That installs the bundled **GIF Deck Screensaver** profile used for the one-key screen saver. If you choose Cancel or close the prompt, the screen saver still works on your **Full Deck GIF** keys, and the panel shows that the full-deck profile is not installed. To install it later, run the installer again (or replace the plugin files with the release files again) and choose **Install Profiles** when Stream Controller asks. Until then, double-click a **Full Deck GIF** key to stop the screen saver.
+Choosing **Cancel** closes the prompt without installing the profile. The screen saver then still works on your **Full Deck GIF** keys only, and the panel shows that the full-deck profile is not installed. To get the prompt again, quit Stream Controller, run the installer (or replace the plugin folder) once more, and restart the app.
 
 ### Use one key (recommended)
 
@@ -124,7 +134,7 @@ All Full Deck GIF keys share the same main GIF, playlist, options, layout and ti
 - **Item timing**: each item gets its full interval after it has been prepared and shown. GIF frames animate during that turn; still images stay on screen without repaint traffic. When the interval ends, the next item loads; after the last item the loop wraps to the first.
 - **Pressing keys while the screen saver runs**: any deck key click is counted. The first click keeps the screen saver on and sets `pressCount: 1`; a second click of the same signal kind within **700 ms** stops the screen saver, saves `running: false` and rebuilds the main GIF. After 700 ms, `pressCount` returns to 0, so two clicks far apart do not stop it. A 120 ms window counts different host signals from one physical click (`stopBackground`, `keyUpCord`, `keyUp`) as one click. A deck key that starts the screen saver already counts as the first click of a double-click; panel and idle starts need two clicks. Without the bundled profile, only the **Full Deck GIF** keys show the screen saver and can stop it. The panel **Stop screensaver** button, a main GIF upload and **Use demo** stop at once. Stop, the stopping key clicks, a main GIF upload and **Use demo** all clear the saved running flag.
 - **Automatic start limits**: auto-start waits until the playlist has at least one readable file, at least one **Full Deck GIF** key is on the deck, and no upload or file check is running. It runs only while the plugin is ready or showing an error. After the screen saver stops, the idle countdown starts again. An aborted or timed-out upload also arms the idle timer again. If the host sends `unRegistrationScreenSaverEvent` (another plugin took screen saver control), the screen saver stops and auto-start stays off until the plugin restarts; the panel **Start screensaver** button and a deck key still work.
-- **Full-deck profile takeover**: when fewer than 15 keys run **Full Deck GIF**, a running screen saver sends `switchToProfile` with the profile name **GIF Deck Screensaver** for the deck device. Stream Controller saves the current profile state, then switches to the bundled 15-key profile; the plugin paints the 15 keys. The switch is detected when new keys appear, and the state is shown as **active**. The bundled profile file is `GIF Deck Screensaver.streamDockProfile` in the plugin folder (release copy `GIF-Deck-Screensaver.streamDockProfile`), matching `Profiles[0].Name` in `manifest.json` (`DeviceType: 2`). With all 15 keys filled, tile mode is used and no profile switch is sent. If the host does not switch within 1.5 s, the state becomes **unavailable**, a warning is written to the log, and the screen saver keeps painting the **Full Deck GIF** keys. If the switch arrives late, it is still detected and restored on stop. On stop, the plugin sends `switchToProfile` with an empty profile name, which restores the profile the host saved before the switch. It sends this restore again every 700 ms (up to 3 times) until the user's original keys come back. If the restore is still active at shutdown, the plugin sends it again and flushes the socket before exit. The side info screen (column 5) never gets images or commands.
+- **Full-deck profile takeover**: when fewer than 15 keys run **Full Deck GIF**, a running screen saver sends `switchToProfile` with the profile name **GIF Deck Screensaver** for the deck device. Stream Controller saves the current profile state, then switches to the bundled 15-key profile; the plugin paints the 15 keys. The switch is detected when new keys appear, and the state is shown as **active**. The bundled profile file is `GIF Deck Screensaver.streamDockProfile` inside the plugin folder, matching `Profiles[0].Name` in `manifest.json` (`DeviceType: 2`, `AutoInstall: true`). Stream Controller looks up this file inside the plugin folder, maps `DeviceType: 2` to the CN001 deck, and offers **Install Profiles** when the plugin is installed or updated. There is no standalone profile download in `release/` since 1.2.2. With all 15 keys filled, tile mode is used and no profile switch is sent. If the host does not switch within 1.5 s, the state becomes **unavailable**, a warning is written to the log, and the screen saver keeps painting the **Full Deck GIF** keys. If the switch arrives late, it is still detected and restored on stop. On stop, the plugin sends `switchToProfile` with an empty profile name, which restores the profile the host saved before the switch. It sends this restore again every 700 ms (up to 3 times) until the user's original keys come back. If the restore is still active at shutdown, the plugin sends it again and flushes the socket before exit. The side info screen (column 5) never gets images or commands.
 - **Restart behavior**: if the screen saver was running when the plugin stopped, it resumes on the next plugin start from the first playlist item that still exists on disk. If the plugin shuts down cleanly while its takeover profile is active, it asks the host to restore the user profile before closing. If the app ends without that restore, the saved profile state may be lost; select your own profile again in Stream Controller if the deck stays on the **GIF Deck Screensaver** profile. If the main GIF upload was in progress when the plugin stopped, only fully saved uploads are kept. Auto-start is available again after a restart.
 - **Missing or broken files**: if a playlist file is missing, it is skipped. If none of the playlist files can be read, the screen saver stops and the main GIF plays with a note in the panel. If a file fails to render during playback, that item is removed from the playlist and the next item loads; if none remain, the screen saver stops.
 - **A delay of 0 or 0.01 s** in a GIF is treated as 0.1 s, as browsers do. The shortest rendered frame delay is 33 ms.
@@ -133,6 +143,13 @@ All Full Deck GIF keys share the same main GIF, playlist, options, layout and ti
 - If a key is removed or the layer changes, the remaining keys keep playing; with no GIF Deck keys visible, playback and the screen saver timer pause until keys return.
 - If the saved main GIF file is missing, the demo plays and the panel shows a note.
 - Plugin log: `plugin/log/plugin.log` inside the installed plugin folder (rotates at 2 MB, at most one old file). Static files and the log folder are found from the running script path, so the plugin works from any install folder.
+
+## Troubleshooting the update
+
+- **The deck behaves like the old version.** Check `<plugins>\com.freebuff.streamdock.gifdeck.sdPlugin\manifest.json` (`"Version": "1.2.2"`) and the first line of `plugin/log/plugin.log` (`Starting GIF Deck 1.2.2`). If it says 1.2.0 or 1.2.1, the plugin update did not get installed. Run `Install-GIF-Deck.bat` or `install.bat`; it replaces the plugin folder and keeps your GIFs, settings and playlist.
+- **Running `GIF Deck Screensaver.streamDockProfile` made a new scene.** That file is a normal scene file. Stream Controller imports it as a regular user scene, not as the bundled plugin profile. Delete that scene after installing 1.2.2 and clicking **Install Profiles**. The bundled copy lives inside the plugin folder and is no longer a separate release download.
+- **No Install Profiles prompt.** Quit Stream Controller completely (including the tray icon), run `Install-GIF-Deck.bat` again, then start Stream Controller. Stream Controller shows the prompt when a plugin with `AutoInstall` profiles is installed or updated. Choosing **Cancel** only skips the install for that run; the profile stays uninstalled until you accept the prompt.
+- **The linked MiraBox “Screen Saver” store plugin.** It is a separate MiraBox plugin for Windows lock-screen pictures; GIF Deck does not use it and you do not need it for the one-key deck screen saver.
 
 ## How it works
 
@@ -157,10 +174,11 @@ gif-deck/
 ├─ tools/
 │  ├─ make_assets.py                Draws icons, splash tiles and the demo GIF (Pillow)
 │  ├─ preview.js                    Renders demo frames through the real engine
-│  ├─ build.py                      Bundles, packages, validates, writes previews
+│  ├─ build.py                      Bundles, packages, validates, writes previews and the installer
+│  ├─ install-release.bat           Template for the release installer
 │  └─ selftest.js                   Unit + mock-host integration tests
 ├─ preview/                         README preview images
-├─ release/                         Release assets: plugin ZIP (two names), scene, screensaver profile
+├─ release/                         Release assets: Install-GIF-Deck.bat, GIF-Deck-Plugin.zip, GIF Deck.streamDockProfile
 ├─ com.freebuff.streamdock.gifdeck.sdPlugin/   Built plugin folder
 ├─ install.bat / install-mac.command
 ├─ README.md, LICENSE, THIRD_PARTY_NOTICES.md
@@ -173,7 +191,7 @@ Prerequisites: Bun (bundler), Python 3.10+ with Pillow (to regenerate artwork), 
 ```bash
 bun install
 python tools/make_assets.py      # optional: regenerate icons, demo.gif, preview images
-python tools/build.py            # bundle, build scene + ZIPs, previews, validation
+python tools/build.py            # bundle, build scene + bundled profile + ZIP + installer, previews, validation
 node tools/selftest.js           # 1490 checks (28 steps) with a mock Stream Controller host
 ```
 
@@ -185,7 +203,7 @@ node tools/selftest.js           # 1490 checks (28 steps) with a mock Stream Con
 
 Checked for this release:
 
-- Build validation: manifest paths, demo GIF signature, 15 splash tiles, `Profiles` entry **GIF Deck Screensaver** (`DeviceType: 2`, `ReadOnly: false`, `AutoInstall: true`), bundled profile `GIF Deck Screensaver.streamDockProfile` with 15 GIF Deck keys, both release profile copies match the plugin copy, scene contains exactly 15 Keypad actions for `0,0`…`4,2` (no info slots), the release ZIP has the plugin folder, manifest, backend, settings panel, scene, bundled profile and no logs, and the bundled `plugin/index.js` contains no build-machine path.
+- Build validation: manifest paths, `UUID` = `com.freebuff.streamdock.gifdeck`, `Version` = 1.2.2 (same as `package.json`), demo GIF signature, 15 splash tiles, `Profiles` entry **GIF Deck Screensaver** (`DeviceType: 2`, `ReadOnly: false`, `AutoInstall: true`), bundled profile `GIF Deck Screensaver.streamDockProfile` inside the plugin folder with 15 GIF Deck keys (`DeviceUUID: CN001V3Device`, `DeviceModel: 20GBA9901`), no standalone screensaver profile in `release/`, scene contains exactly 15 Keypad actions for `0,0`…`4,2` (no info slots), `release/Install-GIF-Deck.bat` has the pinned 1.2.2 ZIP URL, version check, running-app check (`findstr`), stale-local-ZIP download fallback, bundled-profile check and **Install Profiles** steps, `install.bat` has the same version and running-app/profile checks, the release ZIP has the plugin folder, manifest, backend, settings panel, scene, bundled profile and no logs, and the bundled `plugin/index.js` contains no build-machine path.
 - `node tools/selftest.js`: **1490 checks in 28 steps, all passing**:
   - PNG encoder round-trip (signature, chunk CRCs, pixel data).
   - GIF engine: delay normalization, speed scaling, disposal 2 and 3, transparent pixels → black, 5 × 3 geometry, 15 tiles per frame, cancellation, and the optional full-panel image helper kept in the engine tests.
@@ -200,20 +218,26 @@ Checked for this release:
   - Late switch, lost restore and shutdown flush: when the host applies the profile only after the 1.5 s test wait, the state first shows `unavailable` on the user key, then detects the late switch, shows 15 keys and registers with the profile key context. When the mock host drops the first restore frame, the plugin resends it after 700 ms; the user key returns, the main GIF repaints and no third restore is sent. A direct `WSClient.closeAfterFlush` check confirms that a final frame sent before closing reaches the host.
   - Upgrade and limits: version 1 and version 2 state files load with saved GIF/options/playlist and upgrade to version 3 on disk and in app settings with default `autoStart: true`, `idleMinutes: 2`; a seeded 200-item playlist keeps all files and rejects a 201st playlist upload while a main GIF upload is still accepted.
   - Property Inspector routing against the real-app rules (active action-instance context only), panel close/abort/reopen flows.
-- Settings panel visual check: **not repeated for 1.2.1**. The new stop and profile hints, plus the one-key coverage text, were checked through the Node VM panel test and backend status flows, but the updated panel was not opened in a browser for this release. The 1.1.0 panel had passed a Chromium check in the previous release.
+- Settings panel visual check: **not repeated for 1.2.2**. The panel files did not change in this release. The stop and profile hints, plus the one-key coverage text, were checked through the Node VM panel test and backend status flows; the updated panel was not opened in a browser.
 - `preview/device-preview.png` was composed from the plugin engine's real tiles for frame 0 of the demo GIF.
+
+Verified by read-only inspection of the installed app (Stream Controller 3.10.206.1103, `Stream Controller.exe`; no app files or AppData changed):
+
+- The manifest parser reads top-level `UUID` (or falls back to the `.sdPlugin` folder name) and the `Profiles[]` fields `Name`, `DeviceType`, `ReadOnly`, `DontAutoSwitchWhenInstalled`, `AutoInstall`.
+- `installBundledPluginProfiles` reads `manifest.json`, looks in the plugin folder for `GIF Deck Screensaver.streamDockProfile`, maps `CN001V3Device` to `DeviceType: 2` using the app's device table, checks whether the profile is already installed, and shows the `PluginContainsPreconfiguredProfiles` dialog with **Install Profiles** and **Cancel** buttons. There is no silent auto-install branch; the prompt is how the bundled profile gets registered.
+- The `switchToProfile` handler reads payload `profile` (and optional `page`), resolves the plugin from the registered `context`, requires the profile to be installed through that plugin-profile registry, saves the current profile, then loads the requested profile. An empty `profile` restores the saved profile. A normal scene imported from a `.streamDockProfile` file, even with the same **GIF Deck Screensaver** name, is not accepted as the bundled profile.
+- Versions before 1.2.2 had no plugin installer, and the old standalone `GIF-Deck-Screensaver.streamDockProfile` download only imported a normal scene named **GIF Deck Screensaver** rather than installing the plugin profile. v1.2.2 removes that standalone release file and ships `Install-GIF-Deck.bat` instead.
 
 Not checked here:
 
-- Loading this plugin inside the real Stream Controller process, the install/update prompt, adding the bundled **GIF Deck Screensaver** profile and switching to or restoring it on physical CN001 hardware. The running app and AppData were left untouched. The mock host follows the SDK `switchToProfile` format and the host behavior found by reading the app, but the real host was not exercised.
-- Real-host behavior of `registrationScreenSaverEvent`, `unRegistrationScreenSaverEvent`, `keyUpCord`, `keyDownCord`, host `stopBackground` events and key delivery on the 15-key profile. The mock host checks message shape, order and profile switching only.
-- The bundled profile's `DeviceType: 2` mapping and the host's file lookup for `GIF Deck Screensaver.streamDockProfile` (placed in the plugin root, matching `Profiles[0].Name`). If Stream Controller does not offer or apply the profile, the panel shows that the full-deck profile is not installed and the screen saver still works on the **Full Deck GIF** keys.
+- Installing or updating the plugin inside the real Stream Controller process, the **Install Profiles** prompt, switching to or restoring the bundled profile, and double-click stop on physical CN001 hardware. The running app and AppData were left untouched. The mock host checks message shape, order and profile switching; the host functions above were checked by static inspection only.
+- Real-host behavior of `registrationScreenSaverEvent`, `unRegistrationScreenSaverEvent`, `keyUpCord`, `keyDownCord`, host `stopBackground` events and key delivery on the 15-key profile.
 - Importing `GIF Deck.streamDockProfile` through the app's Scenes dialog, and physical key presses on the deck.
 - A clean process shutdown (SIGTERM) while the takeover profile is active. On Windows a SIGTERM kill ends the process at once, so that signal path was not exercised; the final-frame flush it uses is checked in step 23, and restore retries are checked in step 28.
 - A full 60-second screen saver turn or a real 1–5 minute idle wait in real time, overnight looping and a near-200-item playlist on hardware. Those timers are covered by tests with `GIFDECK_TEST_SAVER_MS`, `GIFDECK_TEST_IDLE_MS` and `GIFDECK_TEST_TAKEOVER_MS`.
 - macOS. The code uses the macOS paths, but only Windows was exercised.
 
-If something differs on your deck (for example the screen saver fills only part of the panel, the profile is not applied, or one click stops the screen saver instead of a double-click), check `plugin/log/plugin.log` and the hints in the panel. A real-app report with the log would help fix host-specific behavior.
+If something differs on your deck (for example the screen saver fills only part of the panel, the profile is not applied, or one click stops the screen saver instead of a double-click), first check that `manifest.json` says `1.2.2` and that `plugin/log/plugin.log` starts with `Starting GIF Deck 1.2.2`. Then share the log and the hints shown in the panel.
 
 ## License
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the GIF Deck Stream Dock plugin, scene file, preview, and release ZIPs.
+"""Build the GIF Deck Stream Dock plugin, scene, bundled profile, installer, ZIP and previews.
 
 Run from the project folder:
   python tools/build.py                 # build with existing assets
@@ -34,9 +34,12 @@ ACTION_UUID = "com.freebuff.streamdock.gifdeck.tile"
 SCENE_NAME = "GIF Deck.streamDockProfile"
 TAKEOVER_PROFILE_NAME = "GIF Deck Screensaver"
 TAKEOVER_PROFILE_FILE = TAKEOVER_PROFILE_NAME + ".streamDockProfile"
-TAKEOVER_RELEASE_NAME = "GIF-Deck-Screensaver.streamDockProfile"
 PLUGIN_OUT = ROOT / PLUGIN_FOLDER
 ZIP_NAME = "GIF-Deck-Plugin.zip"
+INSTALLER_NAME = "Install-GIF-Deck.bat"
+INSTALLER_TEMPLATE = TOOLS / "install-release.bat"
+VERSION = json.loads((SRC / "manifest.json").read_text(encoding="utf-8"))["Version"]
+RELEASE_URL = f"https://github.com/MeltdownCore/streamdock-gif-deck/releases/download/v{VERSION}/{ZIP_NAME}"
 FIXED_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
 
 
@@ -134,6 +137,15 @@ def make_scene(path, name="GIF Deck"):
     return manifest
 
 
+def make_installer():
+    text = INSTALLER_TEMPLATE.read_text(encoding="utf-8")
+    text = text.replace("@VERSION@", VERSION).replace("@ZIP_URL@", RELEASE_URL)
+    text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+    out = RELEASE / INSTALLER_NAME
+    out.write_bytes(text.encode("utf-8"))
+    return out
+
+
 def copy_plugin_files():
     if PLUGIN_OUT.exists():
         shutil.rmtree(PLUGIN_OUT)
@@ -204,6 +216,10 @@ def validate():
 
     manifest = json.loads((PLUGIN_OUT / "manifest.json").read_text(encoding="utf-8"))
     check(manifest.get("SDKVersion") == 3, "manifest SDKVersion must be 3")
+    check(manifest.get("UUID") == PLUGIN_ID, "manifest UUID mismatch")
+    check(manifest.get("Version") == VERSION, "manifest Version mismatch")
+    package_version = json.loads((ROOT / "package.json").read_text(encoding="utf-8")).get("version")
+    check(package_version == VERSION, "package.json version differs from manifest Version")
     check(manifest.get("Name") == "GIF Deck", "manifest Name mismatch")
     check(manifest.get("Nodejs", {}).get("Version") == "20", "manifest Nodejs.Version must be 20")
     actions = manifest.get("Actions", [])
@@ -223,14 +239,13 @@ def validate():
     check(profile_entry.get("ReadOnly") is False, "bundled profile ReadOnly must be false")
     bundled_profile = PLUGIN_OUT / TAKEOVER_PROFILE_FILE
     check(bundled_profile.exists(), "bundled profile file is missing from the plugin folder")
-    for extra_copy in (RELEASE / TAKEOVER_PROFILE_FILE, RELEASE / TAKEOVER_RELEASE_NAME):
-        check(extra_copy.exists(), f"release profile copy is missing: {extra_copy.name}")
-        if extra_copy.exists() and bundled_profile.exists():
-            check(extra_copy.read_bytes() == bundled_profile.read_bytes(),
-                  f"release profile copy differs from the plugin profile: {extra_copy.name}")
+    for stale_copy in (RELEASE / TAKEOVER_PROFILE_FILE, RELEASE / "GIF-Deck-Screensaver.streamDockProfile"):
+        check(not stale_copy.exists(), f"release must not contain a standalone screensaver profile: {stale_copy.name}")
     if bundled_profile.exists():
         profile_scene = read_json_from_zip(bundled_profile, "manifest.json")
         check(profile_scene.get("Name") == TAKEOVER_PROFILE_NAME, "bundled profile scene Name mismatch")
+        check(profile_scene.get("DeviceUUID") == "CN001V3Device", "bundled profile DeviceUUID mismatch")
+        check(profile_scene.get("DeviceModel") == "20GBA9901", "bundled profile DeviceModel mismatch")
         profile_actions = profile_scene.get("Actions", {})
         check(len(profile_actions) == 15, "bundled profile must place exactly 15 keys")
         check(all(entry.get("UUID") == ACTION_UUID for entry in profile_actions.values()),
@@ -265,11 +280,8 @@ def validate():
         check(pages.get("Current") in pages.get("Pages", []), "scene Pages mismatch")
 
     zip_path = RELEASE / ZIP_NAME
-    copy_path = RELEASE / PLUGIN_FOLDER
     check(zip_path.exists(), "release ZIP missing")
-    check(copy_path.exists(), "named release ZIP copy missing")
-    if zip_path.exists() and copy_path.exists():
-        check(zip_path.read_bytes() == copy_path.read_bytes(), "release ZIP copies differ")
+    check(not (RELEASE / PLUGIN_FOLDER).exists(), "release must not contain the duplicate .sdPlugin ZIP")
     if zip_path.exists():
         with zipfile.ZipFile(zip_path) as zf:
             bad = zf.testzip()
@@ -282,6 +294,30 @@ def validate():
             check(f"{PLUGIN_FOLDER}/extras/{SCENE_NAME}" in names, "release ZIP lacks the scene file")
             check(f"{PLUGIN_FOLDER}/{TAKEOVER_PROFILE_FILE}" in names, "release ZIP lacks the bundled screensaver profile")
             check(not any("/log/" in n for n in names), "release ZIP must not include log files")
+
+    installer_path = RELEASE / INSTALLER_NAME
+    check(installer_path.exists(), "release installer missing")
+    if installer_path.exists():
+        installer = installer_path.read_text(encoding="utf-8")
+        check(installer.startswith("@echo off"), "installer must start with @echo off")
+        check(f"GD_VERSION={VERSION}" in installer, "installer version mismatch")
+        check(f"GD_ZIP_URL={RELEASE_URL}" in installer, "installer download URL mismatch")
+        check("@VERSION@" not in installer and "@ZIP_URL@" not in installer,
+              "installer has unreplaced placeholders")
+        check("GIF Deck Screensaver.streamDockProfile" in installer,
+              "installer does not mention the bundled profile")
+        check("Install Profiles" in installer, "installer does not explain the Install Profiles prompt")
+        check('findstr /I /C:"Stream Controller.exe"' in installer,
+              "installer running-app check missing")
+        check("Stream Controller is running." in installer,
+              "installer does not wait for Stream Controller to close")
+        check(f"The local GIF-Deck-Plugin.zip is not GIF Deck {VERSION}." in installer,
+              "installer does not fall back to the pinned download for an old local ZIP")
+    root_installer = (ROOT / "install.bat").read_text(encoding="utf-8", errors="replace")
+    check(f"GD_VERSION={VERSION}" in root_installer, "install.bat version mismatch")
+    check('findstr /I /C:"Stream Controller.exe"' in root_installer,
+          "install.bat running-app check missing")
+    check("Install Profiles" in root_installer, "install.bat does not explain the Install Profiles prompt")
 
     check((PREVIEW / "device-preview.png").exists(), "preview/device-preview.png missing")
 
@@ -310,15 +346,18 @@ def main():
     make_scene(scene_zip, "GIF Deck")
     shutil.copyfile(scene_zip, PLUGIN_OUT / "extras" / SCENE_NAME)
 
-    takeover_zip = RELEASE / TAKEOVER_PROFILE_FILE
+    for stale in (RELEASE / TAKEOVER_PROFILE_FILE, RELEASE / "GIF-Deck-Screensaver.streamDockProfile", RELEASE / PLUGIN_FOLDER):
+        if stale.is_dir():
+            shutil.rmtree(stale)
+        elif stale.exists():
+            stale.unlink()
+    takeover_zip = PLUGIN_OUT / TAKEOVER_PROFILE_FILE
     make_scene(takeover_zip, TAKEOVER_PROFILE_NAME)
-    shutil.copyfile(takeover_zip, PLUGIN_OUT / TAKEOVER_PROFILE_FILE)
-    shutil.copyfile(takeover_zip, RELEASE / TAKEOVER_RELEASE_NAME)
 
     zip_path = RELEASE / ZIP_NAME
     file_count = make_plugin_zip(zip_path, PLUGIN_OUT)
-    shutil.copyfile(zip_path, RELEASE / PLUGIN_FOLDER)
-    print(f"Packaged {file_count} files into release/{ZIP_NAME} and release/{PLUGIN_FOLDER}")
+    installer_path = make_installer()
+    print(f"Packaged {file_count} files into release/{ZIP_NAME} and wrote release/{INSTALLER_NAME}")
 
     if not args.skip_preview:
         make_previews()
@@ -328,7 +367,7 @@ def main():
     validate()
     print("")
     print("Build complete:")
-    for p in (zip_path, RELEASE / PLUGIN_FOLDER, scene_zip, takeover_zip, RELEASE / TAKEOVER_RELEASE_NAME):
+    for p in (installer_path, zip_path, scene_zip, takeover_zip):
         print(f"  {p.relative_to(ROOT)}  ({p.stat().st_size / 1024:.1f} KB)")
     for name in ("device-preview.png", "panel-demo.png"):
         p = PREVIEW / name
