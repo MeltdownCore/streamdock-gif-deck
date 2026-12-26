@@ -812,13 +812,14 @@ async function testPiClientErrors() {
     initElements(); bindControls();
     const oneItem = [{ id: 'a', name: 'One.png', kind: 'image', format: 'png', width: 96, height: 64, frames: 1, durationMs: 0 }];
     const base = {
-      phase: 'ready', version: '1.3.1', paused: false, canPause: true, error: '', note: '', uploadBusy: false,
+      phase: 'ready', version: '1.4.0', paused: false, canPause: true, error: '', note: '', uploadBusy: false,
       coverage: { cols: 5, rows: 3, total: 15, used: 15, keys: [], missing: [] },
       gif: { name: 'Demo animation', demo: true, kind: 'gif', width: 400, height: 224, frames: 48, durationMs: 3200, bytes: 0 },
       options: { speed: 1, fit: 'fill', gaps: true },
       screensaver: {
         active: false, running: false, items: oneItem, intervalSec: 60, autoStart: true, autoStartBlocked: false,
         idleMinutes: 2, idleArmed: true, idleRemainingMs: 65000, pressCount: 0, maxItems: 200, index: -1, nextChangeMs: 0,
+        screenOffMinutes: 15, maxScreenOffMinutes: 1440, displayOff: false, screenOffInMs: 30000,
       },
     };
     applyStatus(base);
@@ -827,6 +828,14 @@ async function testPiClientErrors() {
     out.idleValue = els.saverIdle.value;
     out.idleDisabled = els.saverIdle.disabled;
     out.subIdle = els.saverStatusSub.textContent;
+    out.screenOffValue = els.saverScreenOff.value;
+    out.screenOffDisabled = els.saverScreenOff.disabled;
+    applyStatus({ ...base, screensaver: { ...base.screensaver, active: true, index: 0, nextChangeMs: 12000, pressCount: 0, screenOffInMs: 30000 } });
+    out.subScreenOff = els.saverStatusSub.textContent;
+    window.__sent = [];
+    els.saverScreenOff.value = '5';
+    if (els.saverScreenOff._listeners && els.saverScreenOff._listeners.change) els.saverScreenOff._listeners.change();
+    out.screenOffSent = window.__sent.length ? window.__sent[window.__sent.length - 1].payload : null;
     window.__sent = [];
     els.saverIdle.value = '4';
     if (els.saverIdle._listeners && els.saverIdle._listeners.change) els.saverIdle._listeners.change();
@@ -855,6 +864,11 @@ async function testPiClientErrors() {
     out.stopHintFallback1 = els.saverStatusSub.textContent;
     applyStatus({ ...base, screensaver: { ...base.screensaver, autoStartBlocked: true } });
     out.subBlocked = els.saverStatusSub.textContent;
+    applyStatus({ ...base, screensaver: { ...base.screensaver, active: true, index: 0, nextChangeMs: 12000, pressCount: 0, displayOff: true, screenOffInMs: 0 } });
+    out.sleepMain = els.saverStatusMain.textContent;
+    out.sleepSub = els.saverStatusSub.textContent;
+    applyStatus({ ...base, coverage: { ...base.coverage, used: 1, missing: [4, 4] }, screensaver: { ...base.screensaver, active: true, index: 0, nextChangeMs: 12000, pressCount: 0, displayOff: true, screenOffInMs: 0, profileTakeover: 'unavailable' } });
+    out.sleepSubFallback = els.saverStatusSub.textContent;
     return out;
   })()`, context);
   eq(result.err1, 'The playlist is full (200 items). Remove an item first.', 'PI shows the uploadStart error');
@@ -893,6 +907,13 @@ async function testPiClientErrors() {
   check(/Click the GIF Deck key again to stop/.test(result.stopHintFallback1), 'fallback second-click hint asks for the GIF Deck key');
   check(/reinstall or update the plugin/i.test(result.takeUnavailableHint), 'PI explains how to install the missing full-deck profile');
   check(/auto-start is off until restart/.test(result.subBlocked) && !/auto-starts after/.test(result.subBlocked), 'PI explains that auto-start is blocked after unregistration');
+  eq(result.screenOffValue, '15', 'PI shows the default screen-off time');
+  eq(result.screenOffDisabled, false, 'PI enables the screen-off time when ready');
+  check(/screen off in 0:30/.test(result.subScreenOff), 'PI shows the screen-off countdown');
+  eq(result.screenOffSent && result.screenOffSent.type, 'setSaverOptions', 'changing screen-off time sends setSaverOptions');
+  eq(result.screenOffSent && result.screenOffSent.screenOffMinutes, 5, 'PI sends the chosen screen-off minutes');
+  check(/Screen is off/.test(result.sleepMain) && /Tap any deck key/.test(result.sleepSub), 'PI explains that the screen is off and how to wake it');
+  check(/Tap the GIF Deck key/.test(result.sleepSubFallback), 'PI asks for a GIF Deck key when only that key is covered');
 }
 
 // ---------------------------------------------------------------------------
@@ -982,7 +1003,7 @@ function debugSummary(host, child) {
   return lines.join('\n');
 }
 
-function spawnPlugin({ pluginDir, dataDir, tmpRoot, host, saverMs, idleMs, takeoverMs }) {
+function spawnPlugin({ pluginDir, dataDir, tmpRoot, host, saverMs, idleMs, takeoverMs, screenOffMs }) {
   const args = [
     path.join(pluginDir, 'plugin', 'index.js'),
     '-port', String(host.port),
@@ -990,7 +1011,7 @@ function spawnPlugin({ pluginDir, dataDir, tmpRoot, host, saverMs, idleMs, takeo
     '-registerEvent', 'registerPlugin',
     '-info', JSON.stringify({
       application: { platform: 'windows', version: '3.10.206.1103', language: 'en' },
-      plugin: { uuid: PLUGIN_UUID, version: '1.3.1' },
+      plugin: { uuid: PLUGIN_UUID, version: '1.4.0' },
       devices: [
         { id: 'CN001V3Device', name: 'CN001V3Device', size: { columns: 5, rows: 3 }, type: 2 },
       ],
@@ -1005,6 +1026,7 @@ function spawnPlugin({ pluginDir, dataDir, tmpRoot, host, saverMs, idleMs, takeo
       ...(saverMs ? { GIFDECK_TEST_SAVER_MS: String(saverMs) } : {}),
       ...(idleMs ? { GIFDECK_TEST_IDLE_MS: String(idleMs) } : {}),
       ...(takeoverMs ? { GIFDECK_TEST_TAKEOVER_MS: String(takeoverMs) } : {}),
+      ...(screenOffMs ? { GIFDECK_TEST_SCREEN_OFF_MS: String(screenOffMs) } : {}),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
@@ -1174,7 +1196,7 @@ async function main() {
         'ready demo status', 0, 30000
       );
       checkPiRouting(host, PI_ACTION_RUN1, appearFrom, 'initial panel');
-      eq(status.version, '1.3.1', 'status version');
+      eq(status.version, '1.4.0', 'status version');
       eq(status.gif.kind, 'gif', 'demo status kind');
       eq(status.gif.format, 'gif', 'demo status format');
       eq(status.main.name, 'Demo animation', 'main name');
@@ -1441,7 +1463,7 @@ async function main() {
       const stateFile = path.join(dataDir, 'state.json');
       check(fs.existsSync(stateFile), 'state.json exists');
       const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-      eq(state.version, 3, 'state version');
+      eq(state.version, 4, 'state version');
       eq(state.saver.running, false, 'state saver running');
       eq(state.saver.intervalSec, 60, 'state saver interval');
       eq(state.saver.autoStart, true, 'state saver auto-start');
@@ -1559,7 +1581,7 @@ async function main() {
       checkPiRouting(host, PI_ACTION_RUN1, stepFrom, 'playlist uploads');
 
       const state = JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8'));
-      eq(state.version, 3, 'state version 3');
+      eq(state.version, 4, 'state version 4');
       eq(state.saver.running, false, 'state saver not running');
       eq(state.saver.items.length, 3, 'state playlist count');
       eq(state.saver.items.map((i) => i.id).join(','), [gifItemId, pngItemId, jpgItemId].join(','), 'state playlist ids');
@@ -1632,6 +1654,46 @@ async function main() {
       );
       eq(status.screensaver.idleArmed, true, 'idle timer armed again');
       check(status.screensaver.idleRemainingMs > 0, 'idle countdown restarts');
+
+      // Screen-off time: any whole number of minutes from 0 (Never) to 1440, default 15.
+      from = host.log.length;
+      host.sendToPlugin({ type: 'setSaverOptions', screenOffMinutes: 1441 });
+      const offErr = await host.waitFor(
+        (m) => m.event === 'sendToPropertyInspector' && m.payload && m.payload.type === 'error',
+        'too long screen-off time error', from, 3000
+      );
+      check(/0 \(Never\) to 1440 minutes/.test(offErr.payload.message), 'too long screen-off time explains the range');
+      from = host.log.length;
+      host.sendToPlugin({ type: 'setSaverOptions', screenOffMinutes: -5 });
+      const negErr = await host.waitFor(
+        (m) => m.event === 'sendToPropertyInspector' && m.payload && m.payload.type === 'error',
+        'negative screen-off time error', from, 3000
+      );
+      check(/0 \(Never\) to 1440 minutes/.test(negErr.payload.message), 'negative screen-off time is rejected');
+      from = host.log.length;
+      host.sendToPlugin({ type: 'setSaverOptions', screenOffMinutes: 7.5 });
+      const fracErr = await host.waitFor(
+        (m) => m.event === 'sendToPropertyInspector' && m.payload && m.payload.type === 'error',
+        'fractional screen-off time error', from, 3000
+      );
+      check(/0 \(Never\) to 1440 minutes/.test(fracErr.payload.message), 'fractional screen-off time is rejected');
+      status = await currentStatus();
+      eq(status.screensaver.screenOffMinutes, 15, 'invalid screen-off time leaves 15 minutes');
+      eq(status.screensaver.maxScreenOffMinutes, 1440, 'maximum screen-off time is reported');
+      eq(status.screensaver.displayOff, false, 'screen is on while the screensaver is off');
+      eq(status.screensaver.screenOffInMs, 0, 'no screen-off countdown while the screensaver is off');
+      from = host.log.length;
+      host.sendToPlugin({ type: 'setSaverOptions', screenOffMinutes: 45 });
+      status = await host.waitForStatus((s) => s.screensaver.screenOffMinutes === 45, 'custom screen-off 45 minutes status', from, 3000);
+      eq(JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8')).saver.screenOffMinutes, 45, 'custom screen-off minutes 45 persisted');
+      from = host.log.length;
+      host.sendToPlugin({ type: 'setSaverOptions', screenOffMinutes: 0 });
+      status = await host.waitForStatus((s) => s.screensaver.screenOffMinutes === 0, 'screen-off never status', from, 3000);
+      eq(JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8')).saver.screenOffMinutes, 0, 'state screen-off minutes 0');
+      from = host.log.length;
+      host.sendToPlugin({ type: 'setSaverOptions', screenOffMinutes: 15 });
+      status = await host.waitForStatus((s) => s.screensaver.screenOffMinutes === 15, 'screen-off back to 15 status', from, 3000);
+      eq(JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8')).saver.screenOffMinutes, 15, 'state screen-off minutes back to 15');
 
       // Reorder: move JPG up, then GIF down and back up.
       from = host.log.length;
@@ -1911,7 +1973,7 @@ async function main() {
 
     await step('Restart restores saved state and resumes the running screensaver', async () => {
       const preRestartState = JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8'));
-      eq(preRestartState.version, 3, 'state before restart is version 3');
+      eq(preRestartState.version, 4, 'state before restart is version 4');
       eq(preRestartState.saver.running, true, 'state before restart has saver running');
       host.closePi(PI_ACTION_RUN1);
       await sleep(40);
@@ -2195,7 +2257,7 @@ async function main() {
             (s) => s.phase === 'ready' && s.gif && s.gif.name === 'Legacy Clip.gif' && s.options.fit === 'fit' && s.options.gaps === false && s.options.speed === 1.5,
             'legacy GIF restored', appearFrom, 10000
           );
-          eq(status.version, '1.3.1', 'legacy status version');
+          eq(status.version, '1.4.0', 'legacy status version');
           eq(status.gif.demo, false, 'legacy GIF kept');
           eq(status.gif.frames, 12, 'legacy GIF frames');
           eq(status.gif.durationMs, 12 * Math.max(33, Math.round(100 / 1.5)), 'legacy speed applied');
@@ -2204,20 +2266,22 @@ async function main() {
           eq(status.screensaver.intervalSec, 60, 'legacy saver default interval');
           eq(status.screensaver.autoStart, true, 'legacy saver gets auto-start on');
           eq(status.screensaver.idleMinutes, 2, 'legacy saver gets a 2 minute idle time');
+          eq(status.screensaver.screenOffMinutes, 15, 'legacy saver gets a 15 minute screen-off time');
           checkPiRouting(legacyHost, 'pi-legacy-1', appearFrom, 'legacy panel');
           check(
-            legacyHost.log.slice(from).some((m) => m.event === 'setGlobalSettings' && m.payload && m.payload.version === 3 &&
+            legacyHost.log.slice(from).some((m) => m.event === 'setGlobalSettings' && m.payload && m.payload.version === 4 &&
               m.payload.gifId === savedId && m.payload.saver && Array.isArray(m.payload.saver.items)),
-            'version 1 global settings upgraded to version 3'
+            'version 1 global settings upgraded to version 4'
           );
           const disk = JSON.parse(fs.readFileSync(path.join(legacyDir, 'state.json'), 'utf8'));
-          eq(disk.version, 3, 'legacy state.json upgraded to version 3');
+          eq(disk.version, 4, 'legacy state.json upgraded to version 4');
           eq(disk.gifId, savedId, 'legacy state gifId kept');
           eq(disk.options.speed, 1.5, 'legacy state speed kept');
           eq(disk.options.fit, 'fit', 'legacy state fit kept');
           eq(disk.saver.items.length, 0, 'legacy state playlist empty');
           eq(disk.saver.autoStart, true, 'legacy state gets auto-start on');
           eq(disk.saver.idleMinutes, 2, 'legacy state gets a 2 minute idle time');
+          eq(disk.saver.screenOffMinutes, 15, 'legacy state gets a 15 minute screen-off time');
           eq(fs.readdirSync(path.join(legacyDir, 'gifs')).join(','), `${savedId}.gif`, 'legacy GIF file kept');
         } finally {
           try { legacyHost.closePi('pi-legacy-1'); } catch (_) { /* ignore */ }
@@ -2261,10 +2325,12 @@ async function main() {
           eq(status.screensaver.running, false, 'full playlist not running');
           eq(status.screensaver.autoStart, true, 'version 2 state gets auto-start on');
           eq(status.screensaver.idleMinutes, 2, 'version 2 state gets a 2 minute idle time');
+          eq(status.screensaver.screenOffMinutes, 15, 'version 2 state gets a 15 minute screen-off time');
           const capDisk = JSON.parse(fs.readFileSync(path.join(legacyDir, 'state.json'), 'utf8'));
-          eq(capDisk.version, 3, 'version 2 state.json upgraded to version 3');
+          eq(capDisk.version, 4, 'version 2 state.json upgraded to version 4');
           eq(capDisk.saver.autoStart, true, 'version 2 disk state gets auto-start on');
           eq(capDisk.saver.idleMinutes, 2, 'version 2 disk state gets a 2 minute idle time');
+          eq(capDisk.saver.screenOffMinutes, 15, 'version 2 disk state gets a 15 minute screen-off time');
           eq(fs.readdirSync(mediaDir).length, 200, 'all 200 playlist files kept');
           const errFrom = legacyHost.log.length;
           legacyHost.sendToPlugin({ type: 'uploadStart', uploadId: 'cap-over', name: 'One Too Many.png', size: pngFixture.length, target: 'playlist' });
@@ -2779,6 +2845,208 @@ async function main() {
       } finally {
         await stopChild(idleChild);
         await idleHost.stop();
+      }
+    });
+
+    await step('Screen off while the screensaver runs: black keys after the timeout, tap wakes it without stopping', async () => {
+      const offDir = path.join(tmpRoot, 'offData');
+      fs.mkdirSync(path.join(offDir, 'media'), { recursive: true });
+      fs.mkdirSync(path.join(offDir, 'gifs'), { recursive: true });
+      fs.writeFileSync(path.join(offDir, 'media', `${pngItemId}.png`), pngFixture);
+      fs.writeFileSync(path.join(offDir, 'media', `${gifItemId}.gif`), uploadGif);
+      const offState = {
+        version: 4, gifId: '', gifName: 'Demo animation', gifSize: 0,
+        options: { fit: 'fill', gaps: true, speed: 1 },
+        saver: {
+          running: false, intervalSec: 60, autoStart: false, idleMinutes: 2, screenOffMinutes: 15,
+          items: [
+            { id: pngItemId, name: 'Blue Pattern.png', kind: 'image', format: 'png', size: pngFixture.length, width: 96, height: 64, frames: 1, durationMs: 0 },
+            { id: gifItemId, name: 'Loop Animation.gif', kind: 'gif', format: 'gif', size: uploadGif.length, width: 200, height: 112, frames: 12, durationMs: 1200 },
+          ],
+        },
+      };
+      fs.writeFileSync(path.join(offDir, 'state.json'), JSON.stringify(offState));
+      const offHost = new MockHost();
+      await offHost.start();
+      let offChild = null;
+      try {
+        const startFrom = offHost.log.length;
+        offChild = spawnPlugin({ pluginDir, dataDir: offDir, tmpRoot, host: offHost, saverMs: 8000, idleMs: 3600000, screenOffMs: 1000 });
+        await offHost.waitFor((m) => m.event === 'registerPlugin' && m.uuid === PLUGIN_UUID, 'registerPlugin off host', startFrom, 8000);
+        await offHost.waitFor((m) => m.event === 'getGlobalSettings', 'getGlobalSettings off host', startFrom, 3000);
+        offHost.sendGlobalSettings(offState);
+        const piFrom = offHost.log.length;
+        offHost.openPi('pi-off-1');
+        offHost.sendToPlugin({ type: 'getStatus' });
+        await offHost.waitForStatus((s) => s.phase === 'ready' && s.coverage.used === 0, 'off host ready', piFrom, 30000);
+        const infoOff = new Set();
+        let from = offHost.log.length;
+        appearRun(offHost, 'offrun', infoOff);
+        let status = await offHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.coverage.used === 15 && s.screensaver.idleArmed === false,
+          'off host 15 keys ready', from, 15000
+        );
+        eq(status.screensaver.screenOffMinutes, 15, 'saved screen-off time is 15 minutes');
+        eq(status.screensaver.maxScreenOffMinutes, 1440, 'screen-off limit is 24 hours');
+        eq(status.screensaver.displayOff, false, 'screen is on before the screensaver starts');
+        eq(status.screensaver.screenOffInMs, 0, 'no screen-off countdown while the screensaver is off');
+
+        // Start the screensaver and wait for the screen-off timer (test override 1000 ms).
+        from = offHost.log.length;
+        offHost.sendToPlugin({ type: 'startScreensaver' });
+        status = await offHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.index === 0 && s.screensaver.currentId === pngItemId,
+          'off host screensaver ready', from, 10000
+        );
+        check(status.screensaver.screenOffInMs > 0, 'screen-off countdown runs with the screensaver');
+        const offFrom = offHost.log.length;
+        status = await offHost.waitForStatus(
+          (s) => s.screensaver.active === true && s.screensaver.displayOff === true,
+          'screen turns off by itself', offFrom, 6000
+        );
+        eq(status.screensaver.screenOffInMs, 0, 'screen-off countdown clears when the screen is off');
+        eq(status.screensaver.running, true, 'screensaver stays running while the screen is off');
+        const offImages = await waitUntil(() => {
+          const imgs = offHost.log.slice(offFrom).filter((m) => m.event === 'setImage' && isKeyContext(m.context));
+          return new Set(imgs.map((m) => m.context)).size >= 15 ? imgs : null;
+        }, 3000, 'screen-off key batch');
+        eq(new Set(offImages.map((m) => m.context)).size, 15, 'screen off reaches 15 keys');
+        let blackTiles = 0;
+        for (const m of offImages) {
+          const decoded = decodeDataUrlPng(m.payload.image);
+          const png = require('pngjs').PNG.sync.read(decoded.buf);
+          let allBlack = png.width === 144 && png.height === 144;
+          for (let i = 0; allBlack && i < png.data.length; i += 4) {
+            if (png.data[i] !== 0 || png.data[i + 1] !== 0 || png.data[i + 2] !== 0 || png.data[i + 3] !== 255) allBlack = false;
+          }
+          if (allBlack) blackTiles++;
+        }
+        eq(blackTiles, 15, 'each screen-off tile is opaque black at 144x144');
+        eq(offHost.log.slice(offFrom).filter((m) => m.event === 'setImage' && infoOff.has(m.context)).length, 0, 'screen off never paints info slots');
+
+        // Nothing is repainted while the screen is off.
+        await sleep(600);
+        eq(offHost.log.slice(offFrom).filter((m) => m.event === 'setImage' && isKeyContext(m.context)).length, offImages.length, 'no frames or playlist changes while the screen is off');
+
+        // Removing the current item while dark builds the next item (a GIF) but keeps painting black.
+        const removeFrom = offHost.log.length;
+        offHost.sendToPlugin({ type: 'removeSaverItem', id: pngItemId });
+        status = await offHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.displayOff === true &&
+            s.screensaver.items.length === 1 && s.screensaver.currentId === gifItemId && s.gif && s.gif.name === 'Loop Animation.gif',
+          'next item prepared while the screen is off', removeFrom, 10000
+        );
+        const darkPaint = offHost.log.slice(removeFrom).filter((m) => m.event === 'setImage' && isKeyContext(m.context));
+        check(darkPaint.length >= 15, 'the next item is painted black while the screen stays off');
+        let allDark = true;
+        for (const m of darkPaint.slice(0, 15)) {
+          const png = require('pngjs').PNG.sync.read(decodeDataUrlPng(m.payload.image).buf);
+          for (let i = 0; i < png.data.length; i += 4) {
+            if (png.data[i] !== 0 || png.data[i + 1] !== 0 || png.data[i + 2] !== 0 || png.data[i + 3] !== 255) { allDark = false; break; }
+          }
+        }
+        check(allDark, 'rebuilt tiles stay opaque black while the screen is off');
+
+        // A tap wakes the screensaver with the frame picture. The same tap does not count as a stop press.
+        const wakeFrom = offHost.log.length;
+        offHost.send({ event: 'keyDown', action: TILE_UUID, context: 'offrun-key-2-1', payload: {} });
+        offHost.send({ event: 'keyUp', action: TILE_UUID, context: 'offrun-key-2-1', payload: {} });
+        status = await offHost.waitForStatus(
+          (s) => s.screensaver.active === true && s.screensaver.displayOff === false && s.screensaver.pressCount === 0 && s.phase === 'ready',
+          'tap wakes the screensaver', wakeFrom, 4000
+        );
+        eq(status.screensaver.running, true, 'tap wake keeps the screensaver running');
+        eq(status.screensaver.screenOffMinutes, 15, 'tap wake keeps the screen-off setting');
+        check(status.screensaver.nextChangeMs > 7500 && status.screensaver.nextChangeMs <= 8000, 'the new GIF gets a full playlist interval after wake');
+        check(status.screensaver.screenOffInMs > 0, 'screen-off countdown starts again after wake');
+        const wakeBatch = await waitUntil(() => findFullFrameBatch(offHost, wakeFrom, 'offrun'), 3000, 'frame batch after wake');
+        const wakePng = decodeDataUrlPng(wakeBatch[0].payload.image);
+        check(wakePng.width === 144 && wakePng.height === 144, 'wake repaints 144x144 frame tiles');
+        await sleep(1100);
+        const checkFrom = offHost.log.length;
+        offHost.sendToPlugin({ type: 'getStatus' });
+        status = await offHost.waitForStatus(() => true, 'status after wake guard', checkFrom, 3000);
+        eq(status.screensaver.pressCount, 0, 'the waking tap is not counted as a stop press');
+        eq(status.screensaver.active, true, 'the screensaver stays on after a waking tap');
+        eq(status.screensaver.displayOff, true, 'the screen turns off again after the wake timeout');
+        eq(status.screensaver.screenOffInMs, 0, 'screen-off countdown clears again');
+
+        // Choosing Never while the screen is off wakes it at once and stops the timer.
+        from = offHost.log.length;
+        offHost.sendToPlugin({ type: 'setSaverOptions', screenOffMinutes: 0 });
+        status = await offHost.waitForStatus(
+          (s) => s.screensaver.active === true && s.screensaver.displayOff === false && s.screensaver.screenOffMinutes === 0 && s.screensaver.pressCount === 0,
+          'Never wakes the screen', from, 4000
+        );
+        eq(status.screensaver.screenOffInMs, 0, 'Never clears the screen-off countdown');
+        await sleep(950);
+        const neverFrom = offHost.log.length;
+        offHost.sendToPlugin({ type: 'getStatus' });
+        status = await offHost.waitForStatus(() => true, 'status with screen-off Never', neverFrom, 3000);
+        eq(status.screensaver.displayOff, false, 'screen stays on when screen-off is Never');
+        eq(status.screensaver.active, true, 'screensaver stays on when screen-off is Never');
+
+        // Back to 15 minutes (test override): it turns off again. A held keyDown wakes it; its late keyUp must not count.
+        from = offHost.log.length;
+        offHost.sendToPlugin({ type: 'setSaverOptions', screenOffMinutes: 15 });
+        await offHost.waitForStatus(
+          (s) => s.screensaver.active === true && s.screensaver.displayOff === true && s.screensaver.screenOffMinutes === 15,
+          'screen turns off again after 15 is set', from, 5000
+        );
+        const heldFrom = offHost.log.length;
+        offHost.send({ event: 'keyDown', action: TILE_UUID, context: 'offrun-key-0-0', payload: {} });
+        await sleep(400); // hold the key longer than the 250 ms wake guard
+        offHost.send({ event: 'keyUpCord', device: 'CN001V3Device', payload: { coordinates: { x: 0, y: 0 }, size: { width: 144, height: 144 } }, isInMultiAction: false });
+        offHost.send({ event: 'stopBackground', device: 'CN001V3Device', payload: {} });
+        offHost.send({ event: 'keyUp', action: TILE_UUID, context: 'offrun-key-0-0', payload: {} });
+        status = await offHost.waitForStatus(
+          (s) => s.screensaver.active === true && s.screensaver.displayOff === false && s.screensaver.pressCount === 0,
+          'held tap wakes the screensaver', heldFrom, 4000
+        );
+        const holdCheckFrom = offHost.log.length;
+        offHost.sendToPlugin({ type: 'getStatus' });
+        status = await offHost.waitForStatus(() => true, 'status after held wake', holdCheckFrom, 3000);
+        eq(status.screensaver.pressCount, 0, 'the held waking tap is not counted as a stop press');
+        eq(status.screensaver.active, true, 'the screensaver stays on after a held waking tap');
+
+        // Wait for the screen to turn off again, then wake with a quick tap and double-click to stop.
+        from = offHost.log.length;
+        await offHost.waitForStatus(
+          (s) => s.screensaver.active === true && s.screensaver.displayOff === true,
+          'screen turns off after the held wake', from, 5000
+        );
+        const wake2From = offHost.log.length;
+        offHost.send({ event: 'keyDown', action: TILE_UUID, context: 'offrun-key-0-0', payload: {} });
+        offHost.send({ event: 'keyUp', action: TILE_UUID, context: 'offrun-key-0-0', payload: {} });
+        status = await offHost.waitForStatus(
+          (s) => s.screensaver.active === true && s.screensaver.displayOff === false && s.screensaver.pressCount === 0,
+          'quick tap wakes the screensaver', wake2From, 4000
+        );
+        await sleep(350); // past the 250 ms wake guard, inside the screen-off timeout
+        let pressFrom = offHost.log.length;
+        offHost.send({ event: 'keyUp', action: TILE_UUID, context: 'offrun-key-0-0', payload: {} });
+        status = await offHost.waitForStatus(
+          (s) => s.screensaver.active === true && s.screensaver.pressCount === 1,
+          'first click after wake', pressFrom, 3000
+        );
+        eq(status.screensaver.displayOff, false, 'click after wake keeps the screen on');
+        pressFrom = offHost.log.length;
+        await sleep(150);
+        offHost.send({ event: 'keyUp', action: TILE_UUID, context: 'offrun-key-1-0', payload: {} });
+        status = await offHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === false && s.gif && s.gif.demo === true,
+          'double-click stops the screensaver after wake', pressFrom, 40000
+        );
+        eq(status.screensaver.displayOff, false, 'stopping the screensaver clears the screen-off state');
+        eq(status.screensaver.screenOffInMs, 0, 'stopping the screensaver clears the screen-off countdown');
+        eq(status.screensaver.running, false, 'stopping saves running=false');
+        check(offHost.log.slice(pressFrom).some((m) => m.event === 'setImage' && isKeyContext(m.context)), 'main GIF repaints after the screensaver stops');
+        eq(offHost.piRoutingErrors.length, 0, 'no PI routing errors in the screen-off host');
+        eq(offHost.protocolError, null, 'no protocol errors in the screen-off host');
+        offHost.closePi('pi-off-1');
+      } finally {
+        await stopChild(offChild);
+        await offHost.stop();
       }
     });
 

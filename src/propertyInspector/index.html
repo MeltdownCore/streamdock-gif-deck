@@ -148,6 +148,11 @@
           </select>
         </div>
       </div>
+      <div class="field">
+        <label for="saverScreenOff">Turn screen off after (minutes)</label>
+        <input type="number" id="saverScreenOff" min="0" max="1440" step="1" value="15" inputmode="numeric" disabled>
+        <span class="chk-sub">0 = never. While the screensaver runs, all 15 keys turn black (the backlight stays on). Tap a deck key to bring the screensaver back.</span>
+      </div>
       <button type="button" class="file-btn" id="saverAddBtn" disabled>
         <svg class="file-icon" viewBox="0 0 24 24" aria-hidden="true">
           <rect x="3" y="4" width="18" height="16" rx="3" fill="none" stroke="currentColor" stroke-width="1.8"/>

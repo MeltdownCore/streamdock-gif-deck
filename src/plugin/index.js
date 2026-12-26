@@ -24,9 +24,10 @@ const {
   buildFrames,
 } = require('./gif-engine');
 const { detectMediaFormat, inspectImage, buildStillFrames } = require('./image-engine');
+const { PNG } = require('pngjs');
 
-const VERSION = '1.3.1';
-const STATE_VERSION = 3;
+const VERSION = '1.4.0';
+const STATE_VERSION = 4;
 const TILE_UUID = 'com.freebuff.streamdock.gifdeck.tile';
 const FALLBACK_PLUGIN_UUID = 'com.freebuff.streamdock.gifdeck';
 const DEMO_NAME = 'Demo animation';
@@ -38,9 +39,13 @@ const SAVER_INTERVALS_SEC = Object.freeze([30, 60, 120, 300]);
 const DEFAULT_SAVER_INTERVAL_SEC = 60;
 const SAVER_IDLE_MINUTES = Object.freeze([1, 2, 3, 4, 5]);
 const DEFAULT_SAVER_IDLE_MINUTES = 2;
+const MAX_SAVER_SCREEN_OFF_MINUTES = 1440;
+const DEFAULT_SAVER_SCREEN_OFF_MINUTES = 15;
 const SAVER_PRESSES_TO_STOP = 2;
 const DOUBLE_PRESS_MS = 700;
 const SIGNAL_DEDUPE_MS = 120;
+const WAKE_GUARD_MS = 250;
+const WAKE_PRESS_MAX_MS = 2000;
 const TAKEOVER_TIMEOUT_MS = 1500;
 const TAKEOVER_KICK_MS = 120;
 const RESTORE_RETRY_MS = 700;
@@ -167,6 +172,7 @@ function freshState() {
       intervalSec: DEFAULT_SAVER_INTERVAL_SEC,
       autoStart: true,
       idleMinutes: DEFAULT_SAVER_IDLE_MINUTES,
+      screenOffMinutes: DEFAULT_SAVER_SCREEN_OFF_MINUTES,
       items: [],
     },
   };
@@ -201,6 +207,10 @@ function normalizeSaver(input) {
   const intervalSec = SAVER_INTERVALS_SEC.includes(interval) ? interval : DEFAULT_SAVER_INTERVAL_SEC;
   const idle = Number(src.idleMinutes);
   const idleMinutes = SAVER_IDLE_MINUTES.includes(idle) ? idle : DEFAULT_SAVER_IDLE_MINUTES;
+  const screenOff = src.screenOffMinutes === undefined ? DEFAULT_SAVER_SCREEN_OFF_MINUTES : Number(src.screenOffMinutes);
+  const screenOffMinutes = Number.isInteger(screenOff) && screenOff >= 0 && screenOff <= MAX_SAVER_SCREEN_OFF_MINUTES
+    ? screenOff
+    : DEFAULT_SAVER_SCREEN_OFF_MINUTES;
   const autoStart = src.autoStart === undefined ? true : !!src.autoStart;
   const items = [];
   const seen = new Set();
@@ -213,7 +223,7 @@ function normalizeSaver(input) {
       if (items.length >= MAX_SAVER_ITEMS) break;
     }
   }
-  return { running: !!src.running && items.length > 0, intervalSec, autoStart, idleMinutes, items };
+  return { running: !!src.running && items.length > 0, intervalSec, autoStart, idleMinutes, screenOffMinutes, items };
 }
 
 function normalizeStored(input) {
@@ -244,7 +254,7 @@ function saveDiskState(snapshot) {
 function loadDiskState() {
   try {
     const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
-    if (parsed && [1, 2, STATE_VERSION].includes(parsed.version)) {
+    if (parsed && [1, 2, 3, STATE_VERSION].includes(parsed.version)) {
       return { state: normalizeStored(parsed), migrated: parsed.version !== STATE_VERSION };
     }
   } catch (_) { /* no state yet */ }
@@ -285,6 +295,13 @@ let screensaverActive = false;
 let saverIndex = 0;
 let saverTimer = null;
 let saverDueAt = 0;
+let displayOff = false;
+let screenOffTimer = null;
+let saverActivityAt = 0;
+let saverRemainingMs = 0;
+let wakeGuardUntil = 0;
+let wakePressOpen = false;
+let wakePressAt = 0;
 let saverPresses = 0;
 let saverPressResetTimer = null;
 let lastSaverPressAt = 0;
@@ -332,6 +349,7 @@ const piActionContexts = new Set();
 const piRequestContexts = new Set();
 let piAppearSeen = false;
 const splashUrls = new Map();
+const blackTileUrls = new Map();
 
 // ---------------------------------------------------------------------------
 // Device layout and coverage
@@ -485,6 +503,12 @@ function buildStatus() {
       index: saverOn ? saverIndex : -1,
       currentId: currentSaver ? currentSaver.id : '',
       nextChangeMs: saverOn && saverDueAt ? Math.max(0, saverDueAt - Date.now()) : 0,
+      screenOffMinutes: saver.screenOffMinutes,
+      maxScreenOffMinutes: MAX_SAVER_SCREEN_OFF_MINUTES,
+      displayOff: saverOn && displayOff,
+      screenOffInMs: saverOn && !displayOff && screenOffTimer
+        ? Math.max(0, saverActivityAt + screenOffTimeoutMs() - Date.now())
+        : 0,
       maxItems: MAX_SAVER_ITEMS,
       intervals: [...SAVER_INTERVALS_SEC],
     },
@@ -554,8 +578,24 @@ function loadSplashUrl(inst) {
   return url;
 }
 
+function blackImageUrl(tileSize) {
+  const raw = Math.floor(Number(tileSize) || LIMITS.defaultTile);
+  const size = Math.max(LIMITS.minTile, Math.min(LIMITS.maxTile, raw));
+  if (blackTileUrls.has(size)) return blackTileUrls.get(size);
+  const png = new PNG({ width: size, height: size });
+  png.data.fill(0);
+  for (let i = 3; i < png.data.length; i += 4) png.data[i] = 255;
+  const url = 'data:image/png;base64,' + PNG.sync.write(png).toString('base64');
+  blackTileUrls.set(size, url);
+  return url;
+}
+
 function sendSplash(inst) {
   if (!inst || !inst.isKeypad) return;
+  if (displayOff) {
+    sendImage(inst.context, blackImageUrl(inst.tileSize));
+    return;
+  }
   const url = loadSplashUrl(inst);
   if (url) sendImage(inst.context, url);
 }
@@ -564,6 +604,10 @@ function paintContext(inst, frameIdx) {
   if (!inst || !inst.isKeypad || !frameSet) return false;
   const panel = frameSet.panel;
   if (inst.col < 0 || inst.col >= panel.cols || inst.row < 0 || inst.row >= panel.rows) return false;
+  if (displayOff) {
+    sendImage(inst.context, blackImageUrl(inst.tileSize));
+    return true;
+  }
   if (inst.tileSize !== panel.tileSize) return false;
   const frame = frameSet.frames[frameIdx];
   if (!frame) return false;
@@ -605,14 +649,14 @@ function stopTimer() {
 
 function scheduleTick() {
   stopTimer();
-  if (!frameSet || phase !== 'ready' || runtimePaused || frameSet.frames.length <= 1 || !hasPlayableInstances()) return;
+  if (!frameSet || phase !== 'ready' || runtimePaused || displayOff || frameSet.frames.length <= 1 || !hasPlayableInstances()) return;
   const wait = Math.max(4, frameDueAt - Date.now());
   playTimer = setTimeout(tick, wait);
 }
 
 function tick() {
   playTimer = null;
-  if (!frameSet || phase !== 'ready' || runtimePaused || !hasPlayableInstances()) return;
+  if (!frameSet || phase !== 'ready' || runtimePaused || displayOff || !hasPlayableInstances()) return;
   const now = Date.now();
   if (now + 1 >= frameDueAt) {
     currentFrameIndex = (currentFrameIndex + 1) % frameSet.frames.length;
@@ -625,6 +669,10 @@ function tick() {
 
 function startPlayback(paint, opts) {
   stopTimer();
+  if (displayOff) {
+    if (paint !== false && frameSet && phase === 'ready') paintAll(currentFrameIndex);
+    return;
+  }
   if (!frameSet || phase !== 'ready' || runtimePaused || !hasPlayableInstances()) return;
   if (paint !== false) paintAll(currentFrameIndex, opts);
   if (frameSet.frames.length <= 1) return;
@@ -789,6 +837,8 @@ function resetSaverPressState() {
   lastSaverPressAt = 0;
   lastSaverSignalAt = 0;
   lastSaverSignalSource = '';
+  wakePressOpen = false;
+  wakePressAt = 0;
   if (saverPressResetTimer) { clearTimeout(saverPressResetTimer); saverPressResetTimer = null; }
 }
 
@@ -919,6 +969,7 @@ function beginRestore() {
 function endSaverDisplay() {
   const wasActive = screensaverActive;
   screensaverActive = false;
+  resetScreenOffState();
   resetSaverPressState();
   if (wasActive) {
     beginRestore();
@@ -1034,6 +1085,108 @@ function stopSaverTimer() {
 }
 
 // ---------------------------------------------------------------------------
+// Screen off while the screensaver runs
+// ---------------------------------------------------------------------------
+// Stream Controller gives plugins no event or API that turns off the deck
+// backlight or wakes it. A plugin cannot send the device sleep command. So
+// "screen off" paints every key black and stops GIF and playlist painting
+// until a deck key is tapped again. The tap only wakes the screen; it does
+// not count as a stop press.
+function screenOffTestOverrideMs() {
+  const override = Number(process.env.GIFDECK_TEST_SCREEN_OFF_MS);
+  if (Number.isFinite(override) && override >= 50) return Math.floor(override);
+  return 0;
+}
+
+function screenOffTimeoutMs() {
+  if (!state.saver.screenOffMinutes) return 0;
+  return screenOffTestOverrideMs() || state.saver.screenOffMinutes * 60000;
+}
+
+function stopScreenOffTimer() {
+  if (screenOffTimer) {
+    clearTimeout(screenOffTimer);
+    screenOffTimer = null;
+  }
+}
+
+function resetScreenOffState() {
+  stopScreenOffTimer();
+  displayOff = false;
+  saverActivityAt = 0;
+  saverRemainingMs = 0;
+  wakeGuardUntil = 0;
+  wakePressOpen = false;
+  wakePressAt = 0;
+}
+
+function refreshScreenOffTimer() {
+  stopScreenOffTimer();
+  if (!screensaverActive || displayOff || shuttingDown) return;
+  const timeout = screenOffTimeoutMs();
+  if (!timeout) return;
+  if (!saverActivityAt) saverActivityAt = Date.now();
+  const wait = Math.max(0, saverActivityAt + timeout - Date.now());
+  screenOffTimer = setTimeout(screenOffTick, wait + 5);
+}
+
+function screenOffTick() {
+  screenOffTimer = null;
+  if (!screensaverActive || shuttingDown) return;
+  const timeout = screenOffTimeoutMs();
+  if (!timeout) return;
+  if (Date.now() + 2 < saverActivityAt + timeout) {
+    refreshScreenOffTimer();
+    return;
+  }
+  if (displayOff) return;
+  if (phase !== 'ready' || !hasPlayableInstances()) {
+    screenOffTimer = setTimeout(screenOffTick, 250);
+    return;
+  }
+  enterDisplayOff('timer');
+}
+
+function enterDisplayOff(reason) {
+  if (!screensaverActive || displayOff || phase !== 'ready' || !hasPlayableInstances()) return false;
+  stopScreenOffTimer();
+  displayOff = true;
+  const now = Date.now();
+  saverRemainingMs = saverDueAt ? Math.max(0, saverDueAt - now) : saverIntervalMs();
+  stopTimer();
+  stopSaverTimer();
+  resetSaverPressState();
+  paintAll(currentFrameIndex);
+  log(`Screensaver screen off (${reason || 'timer'}); tap any deck key to wake`);
+  broadcastStatus();
+  return true;
+}
+
+function wakeDisplayFromOff(reason) {
+  if (!displayOff) return false;
+  displayOff = false;
+  const now = Date.now();
+  saverActivityAt = now;
+  resetSaverPressState();
+  lastSaverSignalAt = now;
+  lastSaverSignalSource = reason || 'wake';
+  wakeGuardUntil = now + WAKE_GUARD_MS;
+  wakePressOpen = reason === 'keyDown' || reason === 'keyDownCord';
+  wakePressAt = now;
+  if (screensaverActive && phase === 'ready' && hasPlayableInstances()) {
+    if (!runtimePaused) startPlayback(true);
+    else paintAll(currentFrameIndex);
+    saverDueAt = Date.now() + (saverRemainingMs > 0 ? saverRemainingMs : saverIntervalMs());
+    saverRemainingMs = 0;
+    scheduleSaverTick();
+  }
+  refreshScreenOffTimer();
+  log(`Screensaver screen on (${reason || 'tap'})`);
+  broadcastStatus();
+  return true;
+}
+
+// ---------------------------------------------------------------------------
 // Idle auto-start
 // ---------------------------------------------------------------------------
 function idleTestOverrideMs() {
@@ -1086,7 +1239,7 @@ function resetIdle(reason) {
 
 function scheduleSaverTick() {
   stopSaverTimer();
-  if (!screensaverActive || phase !== 'ready' || !hasPlayableInstances()) return;
+  if (!screensaverActive || displayOff || phase !== 'ready' || !hasPlayableInstances()) return;
   if (!state.saver.items.length) return;
   const wait = Math.max(4, saverDueAt - Date.now());
   saverTimer = setTimeout(saverTick, wait);
@@ -1094,7 +1247,7 @@ function scheduleSaverTick() {
 
 function saverTick() {
   saverTimer = null;
-  if (!screensaverActive || phase !== 'ready') return;
+  if (!screensaverActive || displayOff || phase !== 'ready') return;
   if (!hasPlayableInstances()) return; // syncDeck schedules again when keys return
   if (upload || uploadBusy) {
     // Let an upload (including a playlist preflight build) finish first so two
@@ -1111,7 +1264,7 @@ function saverTick() {
 }
 
 function advanceSaver() {
-  if (!screensaverActive) return;
+  if (!screensaverActive || displayOff) return;
   stopSaverTimer();
   const count = state.saver.items.length;
   if (!count) {
@@ -1227,7 +1380,12 @@ async function rebuild(reason) {
     buildProgress = 1;
     lastError = '';
     statusNote = showingSaver ? '' : (source.note || fallbackNote || '');
-    if (showingSaver) saverDueAt = Date.now() + saverIntervalMs();
+    if (showingSaver) {
+      saverDueAt = Date.now() + saverIntervalMs();
+      // A rebuild while the screen is dark (for example after removing the
+      // current item) starts a fresh item; wake gives it a full interval.
+      if (displayOff) saverRemainingMs = saverIntervalMs();
+    }
     if (frameSet.options.speed !== state.options.speed) retimeFrames(state.options.speed);
     if (buildHandle === handle) buildHandle = null;
 
@@ -1251,6 +1409,7 @@ async function rebuild(reason) {
       registerSaverDevicesForActive();
       scheduleTakeoverCheck();
       if (!deferTimers) scheduleSaverTick();
+      refreshScreenOffTimer();
     } else {
       refreshIdleTimer('rebuild');
     }
@@ -1354,7 +1513,10 @@ function applyStoredState(next, reason) {
     if (!wasActive) {
       resetSaverPressState();
       clearTakeoverState();
+      resetScreenOffState();
+      saverActivityAt = Date.now();
     }
+    if (wasActive && displayOff && !state.saver.screenOffMinutes) wakeDisplayFromOff('settings');
   } else {
     endSaverDisplay();
     stopSaverTimer();
@@ -1372,7 +1534,7 @@ function applyStoredState(next, reason) {
 
 function onGlobalSettings(rawSettings) {
   const incoming = rawSettings && typeof rawSettings === 'object' ? rawSettings : null;
-  const hasValid = !!(incoming && [1, 2, STATE_VERSION].includes(incoming.version));
+  const hasValid = !!(incoming && [1, 2, 3, STATE_VERSION].includes(incoming.version));
   if (!globalSettingsLoaded) {
     globalSettingsLoaded = true;
     if (hasValid) {
@@ -1724,6 +1886,8 @@ function startScreensaver(source) {
   saverIndex = first;
   resetSaverPressState();
   clearTakeoverState();
+  resetScreenOffState();
+  saverActivityAt = Date.now();
   // Every stop needs a fresh double-click on the screensaver keys. The deck
   // press that starts the screen saver does not count as a stop press, but
   // the other signals from that same physical press (keyUpCord,
@@ -1735,6 +1899,7 @@ function startScreensaver(source) {
   stopIdleTimer();
   clearRestoreState();
   registerSaverDevicesForActive();
+  refreshScreenOffTimer();
   log(`Screensaver started (${source || 'panel'})`);
   scheduleTakeoverCheck();
   void rebuild('screensaver-start');
@@ -1760,13 +1925,15 @@ function handleSetSaverOptions(msg, action) {
   const hasInterval = 'intervalSec' in p;
   const hasIdle = 'idleMinutes' in p;
   const hasAuto = 'autoStart' in p;
-  if (!hasInterval && !hasIdle && !hasAuto) {
+  const hasScreenOff = 'screenOffMinutes' in p;
+  if (!hasInterval && !hasIdle && !hasAuto && !hasScreenOff) {
     replyStatus(action);
     return;
   }
   let intervalSec = state.saver.intervalSec;
   let idleMinutes = state.saver.idleMinutes;
   let autoStart = state.saver.autoStart;
+  let screenOffMinutes = state.saver.screenOffMinutes;
   if (hasInterval) {
     const sec = Number(p.intervalSec);
     if (!SAVER_INTERVALS_SEC.includes(sec)) {
@@ -1790,19 +1957,36 @@ function handleSetSaverOptions(msg, action) {
     }
     autoStart = p.autoStart;
   }
+  if (hasScreenOff) {
+    const minutes = Number(p.screenOffMinutes);
+    if (!Number.isInteger(minutes) || minutes < 0 || minutes > MAX_SAVER_SCREEN_OFF_MINUTES) {
+      replyError(action, 'Choose a screen-off time from 0 (Never) to 1440 minutes.');
+      return;
+    }
+    screenOffMinutes = minutes;
+  }
   const intervalChanged = intervalSec !== state.saver.intervalSec;
   const idleChanged = idleMinutes !== state.saver.idleMinutes || autoStart !== state.saver.autoStart;
-  if (!intervalChanged && !idleChanged) {
+  const screenOffChanged = screenOffMinutes !== state.saver.screenOffMinutes;
+  if (!intervalChanged && !idleChanged && !screenOffChanged) {
     replyStatus(action);
     return;
   }
   state.saver.intervalSec = intervalSec;
   state.saver.idleMinutes = idleMinutes;
   state.saver.autoStart = autoStart;
+  state.saver.screenOffMinutes = screenOffMinutes;
   persistState();
   if (intervalChanged && screensaverActive && phase === 'ready') {
-    saverDueAt = Date.now() + saverIntervalMs();
-    scheduleSaverTick();
+    if (displayOff) saverRemainingMs = saverIntervalMs();
+    else {
+      saverDueAt = Date.now() + saverIntervalMs();
+      scheduleSaverTick();
+    }
+  }
+  if (screenOffChanged) {
+    if (!screenOffMinutes && displayOff) wakeDisplayFromOff('settings');
+    else if (screensaverActive && !displayOff) refreshScreenOffTimer();
   }
   if (idleChanged) resetIdle('saver-options');
   broadcastStatus();
@@ -1986,6 +2170,30 @@ function scheduleSaverPressReset() {
 function handleSaverPress(source) {
   if (!screensaverActive) return false;
   const now = Date.now();
+  // While the screen is dark, any deck tap only wakes the screen. The rest of
+  // the signals from that same tap are swallowed by the wake guard so they
+  // never count as the first half of a stop double-click.
+  if (displayOff) {
+    wakeDisplayFromOff(source);
+    return true;
+  }
+  // A keyDown that wakes the screen can be held for a long time. Its signals
+  // are swallowed until keyUp (or the safety limit) and for the short wake
+  // guard after it, so a slow tap never leaves saverPresses at 1.
+  if (wakePressOpen) {
+    lastSaverSignalAt = now;
+    lastSaverSignalSource = source;
+    if (source === 'keyUp' || now - wakePressAt > WAKE_PRESS_MAX_MS) {
+      wakePressOpen = false;
+      wakeGuardUntil = now + WAKE_GUARD_MS;
+    }
+    return true;
+  }
+  if (now < wakeGuardUntil) {
+    lastSaverSignalAt = now;
+    lastSaverSignalSource = source;
+    return true;
+  }
   // One physical press can send stopBackground, keyUpCord and keyUp. Merge
   // different signals that arrive together. A double-click sends the same
   // kind of signal twice, so those two presses are counted separately. The
@@ -1997,6 +2205,8 @@ function handleSaverPress(source) {
   }
   lastSaverSignalAt = now;
   lastSaverSignalSource = source;
+  saverActivityAt = now;
+  refreshScreenOffTimer();
   if (saverPresses > 0 && now - lastSaverPressAt > DOUBLE_PRESS_MS) saverPresses = 0;
   saverPresses += 1;
   lastSaverPressAt = now;
@@ -2139,10 +2349,18 @@ function onMessage(raw) {
       }
       break;
     case 'keyDown':
-      if (!screensaverActive) resetIdle('keyDown');
+      if (screensaverActive) {
+        if (displayOff) wakeDisplayFromOff('keyDown');
+      } else {
+        resetIdle('keyDown');
+      }
       break;
     case 'keyDownCord':
-      if (!screensaverActive) resetIdle('keyDownCord');
+      if (screensaverActive) {
+        if (displayOff) wakeDisplayFromOff('keyDownCord');
+      } else {
+        resetIdle('keyDownCord');
+      }
       break;
     case 'keyUpCord':
       if (screensaverActive) {
@@ -2188,11 +2406,11 @@ function onMessage(raw) {
       break;
     case 'systemDidWakeUp':
       if (!screensaverActive) resetIdle('system-wake');
-      if (frameSet && phase === 'ready' && !runtimePaused) {
+      if (frameSet && phase === 'ready' && !runtimePaused && !displayOff) {
         frameDueAt = Date.now() + frameSet.frames[currentFrameIndex].delayMs;
         scheduleTick();
       }
-      if (screensaverActive && phase === 'ready' && frameSet) {
+      if (screensaverActive && !displayOff && phase === 'ready' && frameSet) {
         saverDueAt = Date.now() + saverIntervalMs();
         scheduleSaverTick();
       }
@@ -2212,6 +2430,7 @@ function shutdown() {
   stopTimer();
   stopSaverTimer();
   stopIdleTimer();
+  stopScreenOffTimer();
   resetSaverPressState();
   // Restore the user's profile if a takeover is still active or its restore
   // was not confirmed yet. Flush the socket before exit so the frame is sent.
@@ -2273,6 +2492,8 @@ function start() {
     if (first >= 0) {
       screensaverActive = true;
       saverIndex = first;
+      resetScreenOffState();
+      saverActivityAt = Date.now();
     } else {
       state = normalizeStored({ ...state, saver: { ...state.saver, running: false } });
       saveDiskState(state);

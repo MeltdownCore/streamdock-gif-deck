@@ -168,7 +168,7 @@ h1 { font-size: 18px; font-weight: 700; line-height: 1.15; letter-spacing: -0.2p
   display: block; margin-bottom: 4px; color: var(--muted);
   font-size: 10.5px; font-weight: 700; letter-spacing: 0.35px;
 }
-select, .btn {
+select, .btn, input[type="number"] {
   width: 100%; height: 34px; padding: 0 9px; border-radius: 8px;
   border: 1px solid #33465f; background-color: #0d1726; color: var(--text);
   font-size: 12px; outline: none;
@@ -178,9 +178,10 @@ select {
   background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5l5 5 5-5' fill='none' stroke='%2395a7c0' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
   background-repeat: no-repeat; background-position: right 9px center;
 }
-select:hover:not(:disabled), .btn:hover:not(:disabled) { border-color: #516a8c; }
-select:focus-visible, .btn:focus-visible, .check input:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 2px; }
-select:disabled, .btn:disabled { opacity: 0.5; cursor: default; }
+input[type="number"] { cursor: text; }
+select:hover:not(:disabled), .btn:hover:not(:disabled), input[type="number"]:hover:not(:disabled) { border-color: #516a8c; }
+select:focus-visible, .btn:focus-visible, input[type="number"]:focus-visible, .check input:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 2px; }
+select:disabled, .btn:disabled, input[type="number"]:disabled { opacity: 0.5; cursor: default; }
 .btn { cursor: pointer; font-weight: 700; }
 .pause-btn { background: linear-gradient(180deg, #1f2d45, #172338); border-color: #3a5070; }
 .pause-btn[aria-pressed="true"] {

@@ -5442,8 +5442,9 @@ var {
   buildFrames
 } = require_gif_engine();
 var { detectMediaFormat, inspectImage, buildStillFrames } = require_image_engine();
-var VERSION = "1.3.1";
-var STATE_VERSION = 3;
+var { PNG } = require_png2();
+var VERSION = "1.4.0";
+var STATE_VERSION = 4;
 var TILE_UUID = "com.freebuff.streamdock.gifdeck.tile";
 var FALLBACK_PLUGIN_UUID = "com.freebuff.streamdock.gifdeck";
 var DEMO_NAME = "Demo animation";
@@ -5455,9 +5456,13 @@ var SAVER_INTERVALS_SEC = Object.freeze([30, 60, 120, 300]);
 var DEFAULT_SAVER_INTERVAL_SEC = 60;
 var SAVER_IDLE_MINUTES = Object.freeze([1, 2, 3, 4, 5]);
 var DEFAULT_SAVER_IDLE_MINUTES = 2;
+var MAX_SAVER_SCREEN_OFF_MINUTES = 1440;
+var DEFAULT_SAVER_SCREEN_OFF_MINUTES = 15;
 var SAVER_PRESSES_TO_STOP = 2;
 var DOUBLE_PRESS_MS = 700;
 var SIGNAL_DEDUPE_MS = 120;
+var WAKE_GUARD_MS = 250;
+var WAKE_PRESS_MAX_MS = 2000;
 var TAKEOVER_TIMEOUT_MS = 1500;
 var TAKEOVER_KICK_MS = 120;
 var RESTORE_RETRY_MS = 700;
@@ -5582,6 +5587,7 @@ function freshState() {
       intervalSec: DEFAULT_SAVER_INTERVAL_SEC,
       autoStart: true,
       idleMinutes: DEFAULT_SAVER_IDLE_MINUTES,
+      screenOffMinutes: DEFAULT_SAVER_SCREEN_OFF_MINUTES,
       items: []
     }
   };
@@ -5616,6 +5622,8 @@ function normalizeSaver(input) {
   const intervalSec = SAVER_INTERVALS_SEC.includes(interval) ? interval : DEFAULT_SAVER_INTERVAL_SEC;
   const idle = Number(src.idleMinutes);
   const idleMinutes = SAVER_IDLE_MINUTES.includes(idle) ? idle : DEFAULT_SAVER_IDLE_MINUTES;
+  const screenOff = src.screenOffMinutes === undefined ? DEFAULT_SAVER_SCREEN_OFF_MINUTES : Number(src.screenOffMinutes);
+  const screenOffMinutes = Number.isInteger(screenOff) && screenOff >= 0 && screenOff <= MAX_SAVER_SCREEN_OFF_MINUTES ? screenOff : DEFAULT_SAVER_SCREEN_OFF_MINUTES;
   const autoStart = src.autoStart === undefined ? true : !!src.autoStart;
   const items = [];
   const seen = new Set;
@@ -5630,7 +5638,7 @@ function normalizeSaver(input) {
         break;
     }
   }
-  return { running: !!src.running && items.length > 0, intervalSec, autoStart, idleMinutes, items };
+  return { running: !!src.running && items.length > 0, intervalSec, autoStart, idleMinutes, screenOffMinutes, items };
 }
 function normalizeStored(input) {
   const out = freshState();
@@ -5658,7 +5666,7 @@ function saveDiskState(snapshot) {
 function loadDiskState() {
   try {
     const parsed = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
-    if (parsed && [1, 2, STATE_VERSION].includes(parsed.version)) {
+    if (parsed && [1, 2, 3, STATE_VERSION].includes(parsed.version)) {
       return { state: normalizeStored(parsed), migrated: parsed.version !== STATE_VERSION };
     }
   } catch (_) {}
@@ -5692,6 +5700,13 @@ var screensaverActive = false;
 var saverIndex = 0;
 var saverTimer = null;
 var saverDueAt = 0;
+var displayOff = false;
+var screenOffTimer = null;
+var saverActivityAt = 0;
+var saverRemainingMs = 0;
+var wakeGuardUntil = 0;
+var wakePressOpen = false;
+var wakePressAt = 0;
 var saverPresses = 0;
 var saverPressResetTimer = null;
 var lastSaverPressAt = 0;
@@ -5726,6 +5741,7 @@ var piActionContexts = new Set;
 var piRequestContexts = new Set;
 var piAppearSeen = false;
 var splashUrls = new Map;
+var blackTileUrls = new Map;
 function registerDevice(id, info) {
   if (!id || !info || typeof info !== "object")
     return;
@@ -5883,6 +5899,10 @@ function buildStatus() {
       index: saverOn ? saverIndex : -1,
       currentId: currentSaver ? currentSaver.id : "",
       nextChangeMs: saverOn && saverDueAt ? Math.max(0, saverDueAt - Date.now()) : 0,
+      screenOffMinutes: saver.screenOffMinutes,
+      maxScreenOffMinutes: MAX_SAVER_SCREEN_OFF_MINUTES,
+      displayOff: saverOn && displayOff,
+      screenOffInMs: saverOn && !displayOff && screenOffTimer ? Math.max(0, saverActivityAt + screenOffTimeoutMs() - Date.now()) : 0,
       maxItems: MAX_SAVER_ITEMS,
       intervals: [...SAVER_INTERVALS_SEC]
     },
@@ -5950,9 +5970,26 @@ function loadSplashUrl(inst) {
   splashUrls.set(file, url);
   return url;
 }
+function blackImageUrl(tileSize) {
+  const raw = Math.floor(Number(tileSize) || LIMITS.defaultTile);
+  const size = Math.max(LIMITS.minTile, Math.min(LIMITS.maxTile, raw));
+  if (blackTileUrls.has(size))
+    return blackTileUrls.get(size);
+  const png = new PNG({ width: size, height: size });
+  png.data.fill(0);
+  for (let i = 3;i < png.data.length; i += 4)
+    png.data[i] = 255;
+  const url = "data:image/png;base64," + PNG.sync.write(png).toString("base64");
+  blackTileUrls.set(size, url);
+  return url;
+}
 function sendSplash(inst) {
   if (!inst || !inst.isKeypad)
     return;
+  if (displayOff) {
+    sendImage(inst.context, blackImageUrl(inst.tileSize));
+    return;
+  }
   const url = loadSplashUrl(inst);
   if (url)
     sendImage(inst.context, url);
@@ -5963,6 +6000,10 @@ function paintContext(inst, frameIdx) {
   const panel = frameSet.panel;
   if (inst.col < 0 || inst.col >= panel.cols || inst.row < 0 || inst.row >= panel.rows)
     return false;
+  if (displayOff) {
+    sendImage(inst.context, blackImageUrl(inst.tileSize));
+    return true;
+  }
   if (inst.tileSize !== panel.tileSize)
     return false;
   const frame = frameSet.frames[frameIdx];
@@ -6007,14 +6048,14 @@ function stopTimer() {
 }
 function scheduleTick() {
   stopTimer();
-  if (!frameSet || phase !== "ready" || runtimePaused || frameSet.frames.length <= 1 || !hasPlayableInstances())
+  if (!frameSet || phase !== "ready" || runtimePaused || displayOff || frameSet.frames.length <= 1 || !hasPlayableInstances())
     return;
   const wait = Math.max(4, frameDueAt - Date.now());
   playTimer = setTimeout(tick, wait);
 }
 function tick() {
   playTimer = null;
-  if (!frameSet || phase !== "ready" || runtimePaused || !hasPlayableInstances())
+  if (!frameSet || phase !== "ready" || runtimePaused || displayOff || !hasPlayableInstances())
     return;
   const now = Date.now();
   if (now + 1 >= frameDueAt) {
@@ -6028,6 +6069,11 @@ function tick() {
 }
 function startPlayback(paint, opts) {
   stopTimer();
+  if (displayOff) {
+    if (paint !== false && frameSet && phase === "ready")
+      paintAll(currentFrameIndex);
+    return;
+  }
   if (!frameSet || phase !== "ready" || runtimePaused || !hasPlayableInstances())
     return;
   if (paint !== false)
@@ -6190,6 +6236,8 @@ function resetSaverPressState() {
   lastSaverPressAt = 0;
   lastSaverSignalAt = 0;
   lastSaverSignalSource = "";
+  wakePressOpen = false;
+  wakePressAt = 0;
   if (saverPressResetTimer) {
     clearTimeout(saverPressResetTimer);
     saverPressResetTimer = null;
@@ -6328,6 +6376,7 @@ function beginRestore() {
 function endSaverDisplay() {
   const wasActive = screensaverActive;
   screensaverActive = false;
+  resetScreenOffState();
   resetSaverPressState();
   if (wasActive) {
     beginRestore();
@@ -6459,6 +6508,104 @@ function stopSaverTimer() {
     saverTimer = null;
   }
 }
+function screenOffTestOverrideMs() {
+  const override = Number(process.env.GIFDECK_TEST_SCREEN_OFF_MS);
+  if (Number.isFinite(override) && override >= 50)
+    return Math.floor(override);
+  return 0;
+}
+function screenOffTimeoutMs() {
+  if (!state.saver.screenOffMinutes)
+    return 0;
+  return screenOffTestOverrideMs() || state.saver.screenOffMinutes * 60000;
+}
+function stopScreenOffTimer() {
+  if (screenOffTimer) {
+    clearTimeout(screenOffTimer);
+    screenOffTimer = null;
+  }
+}
+function resetScreenOffState() {
+  stopScreenOffTimer();
+  displayOff = false;
+  saverActivityAt = 0;
+  saverRemainingMs = 0;
+  wakeGuardUntil = 0;
+  wakePressOpen = false;
+  wakePressAt = 0;
+}
+function refreshScreenOffTimer() {
+  stopScreenOffTimer();
+  if (!screensaverActive || displayOff || shuttingDown)
+    return;
+  const timeout = screenOffTimeoutMs();
+  if (!timeout)
+    return;
+  if (!saverActivityAt)
+    saverActivityAt = Date.now();
+  const wait = Math.max(0, saverActivityAt + timeout - Date.now());
+  screenOffTimer = setTimeout(screenOffTick, wait + 5);
+}
+function screenOffTick() {
+  screenOffTimer = null;
+  if (!screensaverActive || shuttingDown)
+    return;
+  const timeout = screenOffTimeoutMs();
+  if (!timeout)
+    return;
+  if (Date.now() + 2 < saverActivityAt + timeout) {
+    refreshScreenOffTimer();
+    return;
+  }
+  if (displayOff)
+    return;
+  if (phase !== "ready" || !hasPlayableInstances()) {
+    screenOffTimer = setTimeout(screenOffTick, 250);
+    return;
+  }
+  enterDisplayOff("timer");
+}
+function enterDisplayOff(reason) {
+  if (!screensaverActive || displayOff || phase !== "ready" || !hasPlayableInstances())
+    return false;
+  stopScreenOffTimer();
+  displayOff = true;
+  const now = Date.now();
+  saverRemainingMs = saverDueAt ? Math.max(0, saverDueAt - now) : saverIntervalMs();
+  stopTimer();
+  stopSaverTimer();
+  resetSaverPressState();
+  paintAll(currentFrameIndex);
+  log(`Screensaver screen off (${reason || "timer"}); tap any deck key to wake`);
+  broadcastStatus();
+  return true;
+}
+function wakeDisplayFromOff(reason) {
+  if (!displayOff)
+    return false;
+  displayOff = false;
+  const now = Date.now();
+  saverActivityAt = now;
+  resetSaverPressState();
+  lastSaverSignalAt = now;
+  lastSaverSignalSource = reason || "wake";
+  wakeGuardUntil = now + WAKE_GUARD_MS;
+  wakePressOpen = reason === "keyDown" || reason === "keyDownCord";
+  wakePressAt = now;
+  if (screensaverActive && phase === "ready" && hasPlayableInstances()) {
+    if (!runtimePaused)
+      startPlayback(true);
+    else
+      paintAll(currentFrameIndex);
+    saverDueAt = Date.now() + (saverRemainingMs > 0 ? saverRemainingMs : saverIntervalMs());
+    saverRemainingMs = 0;
+    scheduleSaverTick();
+  }
+  refreshScreenOffTimer();
+  log(`Screensaver screen on (${reason || "tap"})`);
+  broadcastStatus();
+  return true;
+}
 function idleTestOverrideMs() {
   const override = Number(process.env.GIFDECK_TEST_IDLE_MS);
   if (Number.isFinite(override) && override >= 100)
@@ -6516,7 +6663,7 @@ function resetIdle(reason) {
 }
 function scheduleSaverTick() {
   stopSaverTimer();
-  if (!screensaverActive || phase !== "ready" || !hasPlayableInstances())
+  if (!screensaverActive || displayOff || phase !== "ready" || !hasPlayableInstances())
     return;
   if (!state.saver.items.length)
     return;
@@ -6525,7 +6672,7 @@ function scheduleSaverTick() {
 }
 function saverTick() {
   saverTimer = null;
-  if (!screensaverActive || phase !== "ready")
+  if (!screensaverActive || displayOff || phase !== "ready")
     return;
   if (!hasPlayableInstances())
     return;
@@ -6541,7 +6688,7 @@ function saverTick() {
   scheduleSaverTick();
 }
 function advanceSaver() {
-  if (!screensaverActive)
+  if (!screensaverActive || displayOff)
     return;
   stopSaverTimer();
   const count = state.saver.items.length;
@@ -6660,8 +6807,11 @@ async function rebuild(reason) {
     buildProgress = 1;
     lastError = "";
     statusNote = showingSaver ? "" : source.note || fallbackNote || "";
-    if (showingSaver)
+    if (showingSaver) {
       saverDueAt = Date.now() + saverIntervalMs();
+      if (displayOff)
+        saverRemainingMs = saverIntervalMs();
+    }
     if (frameSet.options.speed !== state.options.speed)
       retimeFrames(state.options.speed);
     if (buildHandle === handle)
@@ -6688,6 +6838,7 @@ async function rebuild(reason) {
       scheduleTakeoverCheck();
       if (!deferTimers)
         scheduleSaverTick();
+      refreshScreenOffTimer();
     } else {
       refreshIdleTimer("rebuild");
     }
@@ -6781,7 +6932,11 @@ function applyStoredState(next, reason) {
     if (!wasActive) {
       resetSaverPressState();
       clearTakeoverState();
+      resetScreenOffState();
+      saverActivityAt = Date.now();
     }
+    if (wasActive && displayOff && !state.saver.screenOffMinutes)
+      wakeDisplayFromOff("settings");
   } else {
     endSaverDisplay();
     stopSaverTimer();
@@ -6798,7 +6953,7 @@ function applyStoredState(next, reason) {
 }
 function onGlobalSettings(rawSettings) {
   const incoming = rawSettings && typeof rawSettings === "object" ? rawSettings : null;
-  const hasValid = !!(incoming && [1, 2, STATE_VERSION].includes(incoming.version));
+  const hasValid = !!(incoming && [1, 2, 3, STATE_VERSION].includes(incoming.version));
   if (!globalSettingsLoaded) {
     globalSettingsLoaded = true;
     if (hasValid) {
@@ -7154,6 +7309,8 @@ function startScreensaver(source) {
   saverIndex = first;
   resetSaverPressState();
   clearTakeoverState();
+  resetScreenOffState();
+  saverActivityAt = Date.now();
   if (source === "deck") {
     lastSaverSignalAt = Date.now();
     lastSaverSignalSource = "keyUp";
@@ -7161,6 +7318,7 @@ function startScreensaver(source) {
   stopIdleTimer();
   clearRestoreState();
   registerSaverDevicesForActive();
+  refreshScreenOffTimer();
   log(`Screensaver started (${source || "panel"})`);
   scheduleTakeoverCheck();
   rebuild("screensaver-start");
@@ -7185,13 +7343,15 @@ function handleSetSaverOptions(msg, action) {
   const hasInterval = "intervalSec" in p;
   const hasIdle = "idleMinutes" in p;
   const hasAuto = "autoStart" in p;
-  if (!hasInterval && !hasIdle && !hasAuto) {
+  const hasScreenOff = "screenOffMinutes" in p;
+  if (!hasInterval && !hasIdle && !hasAuto && !hasScreenOff) {
     replyStatus(action);
     return;
   }
   let intervalSec = state.saver.intervalSec;
   let idleMinutes = state.saver.idleMinutes;
   let autoStart = state.saver.autoStart;
+  let screenOffMinutes = state.saver.screenOffMinutes;
   if (hasInterval) {
     const sec = Number(p.intervalSec);
     if (!SAVER_INTERVALS_SEC.includes(sec)) {
@@ -7215,19 +7375,39 @@ function handleSetSaverOptions(msg, action) {
     }
     autoStart = p.autoStart;
   }
+  if (hasScreenOff) {
+    const minutes = Number(p.screenOffMinutes);
+    if (!Number.isInteger(minutes) || minutes < 0 || minutes > MAX_SAVER_SCREEN_OFF_MINUTES) {
+      replyError(action, "Choose a screen-off time from 0 (Never) to 1440 minutes.");
+      return;
+    }
+    screenOffMinutes = minutes;
+  }
   const intervalChanged = intervalSec !== state.saver.intervalSec;
   const idleChanged = idleMinutes !== state.saver.idleMinutes || autoStart !== state.saver.autoStart;
-  if (!intervalChanged && !idleChanged) {
+  const screenOffChanged = screenOffMinutes !== state.saver.screenOffMinutes;
+  if (!intervalChanged && !idleChanged && !screenOffChanged) {
     replyStatus(action);
     return;
   }
   state.saver.intervalSec = intervalSec;
   state.saver.idleMinutes = idleMinutes;
   state.saver.autoStart = autoStart;
+  state.saver.screenOffMinutes = screenOffMinutes;
   persistState();
   if (intervalChanged && screensaverActive && phase === "ready") {
-    saverDueAt = Date.now() + saverIntervalMs();
-    scheduleSaverTick();
+    if (displayOff)
+      saverRemainingMs = saverIntervalMs();
+    else {
+      saverDueAt = Date.now() + saverIntervalMs();
+      scheduleSaverTick();
+    }
+  }
+  if (screenOffChanged) {
+    if (!screenOffMinutes && displayOff)
+      wakeDisplayFromOff("settings");
+    else if (screensaverActive && !displayOff)
+      refreshScreenOffTimer();
   }
   if (idleChanged)
     resetIdle("saver-options");
@@ -7419,12 +7599,32 @@ function handleSaverPress(source) {
   if (!screensaverActive)
     return false;
   const now = Date.now();
+  if (displayOff) {
+    wakeDisplayFromOff(source);
+    return true;
+  }
+  if (wakePressOpen) {
+    lastSaverSignalAt = now;
+    lastSaverSignalSource = source;
+    if (source === "keyUp" || now - wakePressAt > WAKE_PRESS_MAX_MS) {
+      wakePressOpen = false;
+      wakeGuardUntil = now + WAKE_GUARD_MS;
+    }
+    return true;
+  }
+  if (now < wakeGuardUntil) {
+    lastSaverSignalAt = now;
+    lastSaverSignalSource = source;
+    return true;
+  }
   if (lastSaverSignalAt && now - lastSaverSignalAt < SIGNAL_DEDUPE_MS && source !== lastSaverSignalSource) {
     lastSaverSignalAt = now;
     return false;
   }
   lastSaverSignalAt = now;
   lastSaverSignalSource = source;
+  saverActivityAt = now;
+  refreshScreenOffTimer();
   if (saverPresses > 0 && now - lastSaverPressAt > DOUBLE_PRESS_MS)
     saverPresses = 0;
   saverPresses += 1;
@@ -7580,12 +7780,20 @@ function onMessage(raw) {
       }
       break;
     case "keyDown":
-      if (!screensaverActive)
+      if (screensaverActive) {
+        if (displayOff)
+          wakeDisplayFromOff("keyDown");
+      } else {
         resetIdle("keyDown");
+      }
       break;
     case "keyDownCord":
-      if (!screensaverActive)
+      if (screensaverActive) {
+        if (displayOff)
+          wakeDisplayFromOff("keyDownCord");
+      } else {
         resetIdle("keyDownCord");
+      }
       break;
     case "keyUpCord":
       if (screensaverActive) {
@@ -7635,11 +7843,11 @@ function onMessage(raw) {
     case "systemDidWakeUp":
       if (!screensaverActive)
         resetIdle("system-wake");
-      if (frameSet && phase === "ready" && !runtimePaused) {
+      if (frameSet && phase === "ready" && !runtimePaused && !displayOff) {
         frameDueAt = Date.now() + frameSet.frames[currentFrameIndex].delayMs;
         scheduleTick();
       }
-      if (screensaverActive && phase === "ready" && frameSet) {
+      if (screensaverActive && !displayOff && phase === "ready" && frameSet) {
         saverDueAt = Date.now() + saverIntervalMs();
         scheduleSaverTick();
       }
@@ -7656,6 +7864,7 @@ function shutdown() {
   stopTimer();
   stopSaverTimer();
   stopIdleTimer();
+  stopScreenOffTimer();
   resetSaverPressState();
   const restoreIds = new Set;
   if (screensaverActive && (takeoverState === "pending" || takeoverState === "active")) {
@@ -7722,6 +7931,8 @@ function start() {
     if (first >= 0) {
       screensaverActive = true;
       saverIndex = first;
+      resetScreenOffState();
+      saverActivityAt = Date.now();
     } else {
       state = normalizeStored({ ...state, saver: { ...state.saver, running: false } });
       saveDiskState(state);

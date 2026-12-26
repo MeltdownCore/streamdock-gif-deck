@@ -41,6 +41,7 @@ function initElements() {
     'saverStatePill', 'saverStatusMain', 'saverStatusSub', 'saverInterval', 'saverToggleBtn',
     'saverCount', 'saverEmpty', 'saverList', 'saverAddBtn', 'saverAddBtnText', 'saverFileInput',
     'saverProgress', 'saverProgressBar', 'saverProgressText', 'saverAutoStart', 'saverIdle',
+    'saverScreenOff',
   ].forEach((id) => { els[id] = $(id); });
 }
 
@@ -489,6 +490,9 @@ function applyStatus(status) {
   els.saverAutoStart.checked = ss.autoStart !== false;
   const idleMinutes = [1, 2, 3, 4, 5].includes(Number(ss.idleMinutes)) ? Number(ss.idleMinutes) : 2;
   if (document.activeElement !== els.saverIdle) els.saverIdle.value = String(idleMinutes);
+  const rawScreenOff = Number(ss.screenOffMinutes);
+  const screenOffMinutes = Number.isInteger(rawScreenOff) && rawScreenOff >= 0 && rawScreenOff <= 1440 ? rawScreenOff : 15;
+  if (document.activeElement !== els.saverScreenOff) els.saverScreenOff.value = String(screenOffMinutes);
   if (!demoBusy && !localUpload) {
     els.pauseBtn.textContent = status.paused ? 'Resume' : 'Pause';
     els.pauseBtn.setAttribute('aria-pressed', status.paused ? 'true' : 'false');
@@ -532,6 +536,7 @@ function refreshUI() {
   const autoStartOn = ss.autoStart !== false;
   els.saverAutoStart.disabled = editLocked;
   els.saverIdle.disabled = editLocked || !autoStartOn;
+  els.saverScreenOff.disabled = editLocked;
   const switching = !!localUpload || demoBusy;
   els.saverToggleBtn.disabled = saverActive
     ? (!connected || switching)
@@ -567,7 +572,12 @@ function refreshUI() {
       : fallbackOnly
         ? ' · GIF Deck Screensaver scene is not installed; only GIF Deck keys show the screensaver'
         : '';
-  if (saverActive) {
+  if (saverActive && ss.displayOff) {
+    mainText = 'Screen is off';
+    const wakeHint = fallbackOnly ? 'Tap the GIF Deck key to wake the screensaver' : 'Tap any deck key to wake the screensaver';
+    subText = wakeHint + (current ? ' · Item ' + (idx + 1) + ' of ' + items.length + ': ' + current.name : '') + '.';
+  } else if (saverActive) {
+    const screenOffText = Number(ss.screenOffInMs) > 0 ? ' · screen off in ' + formatCountdown(ss.screenOffInMs) : '';
     if (current) {
       if (s.phase === 'loading') {
         mainText = 'Loading screensaver item…';
@@ -575,7 +585,7 @@ function refreshUI() {
       } else {
         mainText = 'Screensaver is on';
         subText = 'Item ' + (idx + 1) + ' of ' + items.length + ': ' + current.name +
-          ' · next in ' + formatCountdown(ss.nextChangeMs) + takeoverHint + ' · ' + stopHint;
+          ' · next in ' + formatCountdown(ss.nextChangeMs) + screenOffText + takeoverHint + ' · ' + stopHint;
       }
     } else {
       mainText = 'Screensaver is starting…';
@@ -894,6 +904,11 @@ function bindControls() {
   });
   els.saverIdle.addEventListener('change', () => {
     sendSaverCommand({ type: 'setSaverOptions', idleMinutes: Number(els.saverIdle.value) });
+  });
+  els.saverScreenOff.addEventListener('change', () => {
+    const raw = els.saverScreenOff.value.trim();
+    if (raw === '') return;
+    sendSaverCommand({ type: 'setSaverOptions', screenOffMinutes: Number(raw) });
   });
 
   refreshUI();
