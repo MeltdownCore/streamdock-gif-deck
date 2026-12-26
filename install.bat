@@ -2,7 +2,7 @@
 setlocal EnableExtensions
 title GIF Deck - Installer
 
-set "GD_VERSION=1.3.0"
+set "GD_VERSION=1.3.1"
 set "GD_ZIP=%~dp0release\GIF-Deck-Plugin.zip"
 set "GD_STAGE=%TEMP%\GIF-Deck-Install-%GD_VERSION%"
 set "GD_DEST=%APPDATA%\HotSpot\StreamDock\plugins"

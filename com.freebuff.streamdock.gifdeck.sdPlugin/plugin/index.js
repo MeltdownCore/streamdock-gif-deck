@@ -5442,7 +5442,7 @@ var {
   buildFrames
 } = require_gif_engine();
 var { detectMediaFormat, inspectImage, buildStillFrames } = require_image_engine();
-var VERSION = "1.3.0";
+var VERSION = "1.3.1";
 var STATE_VERSION = 3;
 var TILE_UUID = "com.freebuff.streamdock.gifdeck.tile";
 var FALLBACK_PLUGIN_UUID = "com.freebuff.streamdock.gifdeck";
@@ -5710,6 +5710,7 @@ var restoreAttempts = 0;
 var restoreRetryTimer = null;
 var saverBlocked = false;
 var registeredDevices = new Set;
+var saverRegistration = new Map;
 var lastActivityAt = Date.now();
 var idleTimer = null;
 var buildSeq = 0;
@@ -6147,6 +6148,7 @@ function registerSaverDevice(device) {
   if (!context)
     return;
   registeredDevices.add(device);
+  saverRegistration.set(device, context);
   ws.send(JSON.stringify({ event: "registrationScreenSaverEvent", device, context }));
 }
 function registerSaverDevicesForActive() {
@@ -7440,6 +7442,13 @@ function handleSaverPress(source) {
 function onUnregistrationScreenSaverEvent(msg) {
   if (msg && msg.device && !isOurDeckMsg(msg))
     return;
+  const device = msg && msg.device ? String(msg.device) : "";
+  const context = msg && typeof msg.context === "string" ? msg.context : "";
+  const current = device ? saverRegistration.get(device) : "";
+  if (current && context && context !== current) {
+    log("Ignored screen saver unregistration for an old key context");
+    return;
+  }
   saverBlocked = true;
   registeredDevices.clear();
   log("Host gave screen saver control to another plugin");

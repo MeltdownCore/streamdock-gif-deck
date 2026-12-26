@@ -162,6 +162,11 @@ class MockHost {
     this.savedState = null;
     this.restoredState = null;
     this.sentLog = [];
+    // Real host rule: one screensaver registration per device. A registration
+    // from a different context replaces the old one and the host sends
+    // unRegistrationScreenSaverEvent with the old context to the previous
+    // registrant's plugin. Tests run one plugin, so the notice comes back to it.
+    this.saverRegistrations = new Map();
   }
 
   openPi(actionContext) {
@@ -307,6 +312,7 @@ class MockHost {
     }
     msg._index = this.log.length;
     this.log.push(msg);
+    if (msg.event === 'registrationScreenSaverEvent') this.handleSaverRegistration(msg);
     for (let i = this.waiters.length - 1; i >= 0; i--) {
       const w = this.waiters[i];
       if (msg._index < w.from) continue;
@@ -325,6 +331,17 @@ class MockHost {
       if (this.switchDelayMs > 0) setTimeout(run, this.switchDelayMs);
       else setImmediate(run);
     }
+  }
+
+  handleSaverRegistration(msg) {
+    if (!msg.device) return;
+    const device = String(msg.device);
+    const context = typeof msg.context === 'string' ? msg.context : '';
+    const prev = this.saverRegistrations.get(device);
+    if (prev && prev.context && prev.context !== context) {
+      this.send({ event: 'unRegistrationScreenSaverEvent', action: TILE_UUID, context: prev.context, device });
+    }
+    this.saverRegistrations.set(device, { context });
   }
 
   handleProfileSwitch(msg) {
@@ -795,7 +812,7 @@ async function testPiClientErrors() {
     initElements(); bindControls();
     const oneItem = [{ id: 'a', name: 'One.png', kind: 'image', format: 'png', width: 96, height: 64, frames: 1, durationMs: 0 }];
     const base = {
-      phase: 'ready', version: '1.3.0', paused: false, canPause: true, error: '', note: '', uploadBusy: false,
+      phase: 'ready', version: '1.3.1', paused: false, canPause: true, error: '', note: '', uploadBusy: false,
       coverage: { cols: 5, rows: 3, total: 15, used: 15, keys: [], missing: [] },
       gif: { name: 'Demo animation', demo: true, kind: 'gif', width: 400, height: 224, frames: 48, durationMs: 3200, bytes: 0 },
       options: { speed: 1, fit: 'fill', gaps: true },
@@ -973,7 +990,7 @@ function spawnPlugin({ pluginDir, dataDir, tmpRoot, host, saverMs, idleMs, takeo
     '-registerEvent', 'registerPlugin',
     '-info', JSON.stringify({
       application: { platform: 'windows', version: '3.10.206.1103', language: 'en' },
-      plugin: { uuid: PLUGIN_UUID, version: '1.3.0' },
+      plugin: { uuid: PLUGIN_UUID, version: '1.3.1' },
       devices: [
         { id: 'CN001V3Device', name: 'CN001V3Device', size: { columns: 5, rows: 3 }, type: 2 },
       ],
@@ -1157,7 +1174,7 @@ async function main() {
         'ready demo status', 0, 30000
       );
       checkPiRouting(host, PI_ACTION_RUN1, appearFrom, 'initial panel');
-      eq(status.version, '1.3.0', 'status version');
+      eq(status.version, '1.3.1', 'status version');
       eq(status.gif.kind, 'gif', 'demo status kind');
       eq(status.gif.format, 'gif', 'demo status format');
       eq(status.main.name, 'Demo animation', 'main name');
@@ -2178,7 +2195,7 @@ async function main() {
             (s) => s.phase === 'ready' && s.gif && s.gif.name === 'Legacy Clip.gif' && s.options.fit === 'fit' && s.options.gaps === false && s.options.speed === 1.5,
             'legacy GIF restored', appearFrom, 10000
           );
-          eq(status.version, '1.3.0', 'legacy status version');
+          eq(status.version, '1.3.1', 'legacy status version');
           eq(status.gif.demo, false, 'legacy GIF kept');
           eq(status.gif.frames, 12, 'legacy GIF frames');
           eq(status.gif.durationMs, 12 * Math.max(33, Math.round(100 / 1.5)), 'legacy speed applied');
@@ -2352,6 +2369,13 @@ async function main() {
         check(regs.length >= 1, 'screensaver events are registered');
         check(regs[regs.length - 1].context !== PLUGIN_UUID && isKeyContext(regs[regs.length - 1].context),
           'screensaver registration uses the active action instance context');
+        check(
+          bgHost.sentLog.some((m) => m.event === 'unRegistrationScreenSaverEvent' && m.context === keyCtx),
+          'mock host sends an unregistration notice for the plugin previous key context'
+        );
+        eq(status.screensaver.autoStartBlocked, false, 'a notice for the plugin old key does not block auto-start');
+        eq(bgHost.saverRegistrations.get('CN001V3Device').context, regs[regs.length - 1].context,
+          'mock host keeps the screensaver key registration');
         const firstBatch = await waitUntil(() => findFullFrameBatch(bgHost, from, 'saverdeck'), 8000, 'full-deck screensaver tiles');
         check(firstBatch.every((m) => decodeDataUrlPng(m.payload.image).width === 144), 'screensaver tiles are 144x144');
         eq(new Set(firstBatch.map((m) => m.payload.image)).size, 15, 'screensaver paints 15 distinct tiles');
@@ -2555,6 +2579,17 @@ async function main() {
         );
         eq(npHost.log.slice(startFrom).filter((m) => m.event === 'setBackground' || m.event === 'stopBackground').length, 0, 'no background-layer messages in the fallback run');
         eq(npHost.log.slice(startFrom).filter((m) => m.event === 'switchToProfile' && m.payload && m.payload.profile === '').length, 0, 'fallback never restores a profile that was not switched');
+
+        // A takeover notice without a key context cannot belong to a newer
+        // plugin registration, so it blocks auto-start even while the saver is off.
+        from = npHost.log.length;
+        npHost.send({ event: 'unRegistrationScreenSaverEvent', action: TILE_UUID, device: 'CN001V3Device' });
+        status = await npHost.waitForStatus(
+          (s) => s.screensaver.active === false && s.screensaver.autoStartBlocked === true && s.screensaver.idleArmed === false,
+          'unregistration without context blocks auto-start', from, 3000
+        );
+        eq(status.screensaver.autoStartBlocked, true, 'notice without context blocks auto-start while idle is armed');
+        eq(status.screensaver.idleArmed, false, 'idle timer is disarmed after takeover while inactive');
         eq(npHost.piRoutingErrors.length, 0, 'no PI routing errors in the fallback host');
         eq(npHost.protocolError, null, 'no protocol errors in the fallback host');
         npHost.closePi('pi-noprof-1');
@@ -2580,6 +2615,9 @@ async function main() {
       fs.writeFileSync(path.join(idleDir, 'state.json'), JSON.stringify(idleState));
       const idleHost = new MockHost();
       idleHost.userPage = 3;
+      // The app keeps the last screensaver registration while it runs. After a
+      // plugin restart that context comes from the earlier plugin process.
+      idleHost.saverRegistrations.set('CN001V3Device', { context: 'old-plugin-run-key' });
       await idleHost.start();
       let idleChild = null;
       try {
@@ -2628,6 +2666,11 @@ async function main() {
         eq(status.screensaver.pressCount, 0, 'auto-start does not count as a click');
         eq(status.screensaver.idleArmed, false, 'idle timer stops after auto-start');
         eq(status.screensaver.idleRemainingMs, 0, 'idle countdown stops after auto-start');
+        eq(status.screensaver.autoStartBlocked, false, 'auto-start is not blocked by stale registrations');
+        check(
+          idleHost.sentLog.some((m) => m.event === 'unRegistrationScreenSaverEvent' && m.context === 'old-plugin-run-key'),
+          'stale host registration from an earlier plugin run is replaced without blocking'
+        );
         eq(idleHost.savedState && idleHost.savedState.page, 3, 'mock host records the current page on auto-start');
         check(idleHost.log.slice(from).some((m) => m.event === 'switchToProfile' && m.payload && m.payload.profile === 'GIF Deck Screensaver'), 'auto-start switches to the full-deck screensaver profile');
         const idleRegs = idleHost.log.slice(from).filter((m) => m.event === 'registrationScreenSaverEvent');
@@ -2669,10 +2712,18 @@ async function main() {
         );
         eq(status.screensaver.idleArmed, false, 'idle timer stops again after the second auto-start');
 
+        // The second auto-start replaced the first run's registration; its
+        // notice for the old key context must not block auto-start.
+        eq(status.screensaver.autoStartBlocked, false, 'second auto-start is not blocked by the previous registration');
+        check(idleHost.saverRegistrations.get('CN001V3Device').context.startsWith('saverdeck-key-'),
+          'mock host keeps the latest screensaver key registration');
+
         // Another plugin takes screensaver control: stop now, restore the user profile and stay off.
+        // The host reports the context registered now to the plugin that owned it.
         from = idleHost.log.length;
         idleHost.send({
-          event: 'unRegistrationScreenSaverEvent', action: TILE_UUID, context: 'saverdeck-key-1-1', device: 'CN001V3Device',
+          event: 'unRegistrationScreenSaverEvent', action: TILE_UUID,
+          context: idleHost.saverRegistrations.get('CN001V3Device').context, device: 'CN001V3Device',
         });
         const restore2 = await idleHost.waitFor(
           (m) => m.event === 'switchToProfile' && m.payload && m.payload.profile === '',

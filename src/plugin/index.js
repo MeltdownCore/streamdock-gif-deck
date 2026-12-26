@@ -25,7 +25,7 @@ const {
 } = require('./gif-engine');
 const { detectMediaFormat, inspectImage, buildStillFrames } = require('./image-engine');
 
-const VERSION = '1.3.0';
+const VERSION = '1.3.1';
 const STATE_VERSION = 3;
 const TILE_UUID = 'com.freebuff.streamdock.gifdeck.tile';
 const FALLBACK_PLUGIN_UUID = 'com.freebuff.streamdock.gifdeck';
@@ -303,6 +303,13 @@ let restoreAttempts = 0;
 let restoreRetryTimer = null;
 let saverBlocked = false;
 const registeredDevices = new Set();
+// The host keeps one screensaver registration per device, tied to one key
+// context. When a profile switch makes the plugin register again with a
+// screensaver key, the host sends unRegistrationScreenSaverEvent with the old
+// context to the previous registrant, which is this plugin. Track the context
+// we last registered so such stale notices are not treated as another plugin
+// taking control.
+const saverRegistration = new Map(); // device -> last registered key context
 let lastActivityAt = Date.now();
 let idleTimer = null;
 
@@ -742,6 +749,7 @@ function registerSaverDevice(device) {
   const context = instanceContextForDevice(device);
   if (!context) return;
   registeredDevices.add(device);
+  saverRegistration.set(device, context);
   ws.send(JSON.stringify({ event: 'registrationScreenSaverEvent', device, context }));
 }
 
@@ -2005,6 +2013,19 @@ function handleSaverPress(source) {
 
 function onUnregistrationScreenSaverEvent(msg) {
   if (msg && msg.device && !isOurDeckMsg(msg)) return;
+  const device = msg && msg.device ? String(msg.device) : '';
+  const context = msg && typeof msg.context === 'string' ? msg.context : '';
+  const current = device ? saverRegistration.get(device) : '';
+  // A profile switch makes the plugin register again with a screensaver key
+  // instead of the user's key. The host then sends this event with the old
+  // context to the previous registrant, which is this plugin. Our newer
+  // registration is already in place, so this notice is stale and does not
+  // mean that another plugin took control. A real takeover reports the
+  // context that is registered now.
+  if (current && context && context !== current) {
+    log('Ignored screen saver unregistration for an old key context');
+    return;
+  }
   saverBlocked = true;
   registeredDevices.clear();
   log('Host gave screen saver control to another plugin');
