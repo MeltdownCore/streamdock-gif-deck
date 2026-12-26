@@ -42,7 +42,7 @@ function initElements() {
     'saverStatePill', 'saverStatusMain', 'saverStatusSub', 'saverInterval', 'saverToggleBtn',
     'saverCount', 'saverEmpty', 'saverList', 'saverAddBtn', 'saverAddBtnText', 'saverFileInput',
     'saverProgress', 'saverProgressBar', 'saverProgressText', 'saverAutoStart', 'saverIdle',
-    'saverScreenOff', 'saverFade',
+    'saverScreenOff', 'saverFade', 'saverWakeFade',
   ].forEach((id) => { els[id] = $(id); });
 }
 
@@ -497,6 +497,9 @@ function applyStatus(status) {
   const rawFade = Number(ss.fadeMs);
   const fadeMs = FADE_VALUES.includes(rawFade) ? rawFade : 500;
   if (document.activeElement !== els.saverFade) els.saverFade.value = String(fadeMs);
+  const rawWakeFade = Number(ss.wakeFadeMs);
+  const wakeFadeMs = FADE_VALUES.includes(rawWakeFade) ? rawWakeFade : 0;
+  if (document.activeElement !== els.saverWakeFade) els.saverWakeFade.value = String(wakeFadeMs);
   if (!demoBusy && !localUpload) {
     els.pauseBtn.textContent = status.paused ? 'Resume' : 'Pause';
     els.pauseBtn.setAttribute('aria-pressed', status.paused ? 'true' : 'false');
@@ -542,6 +545,7 @@ function refreshUI() {
   els.saverIdle.disabled = editLocked || !autoStartOn;
   els.saverScreenOff.disabled = editLocked;
   els.saverFade.disabled = editLocked;
+  els.saverWakeFade.disabled = editLocked || Number(ss.screenOffMinutes) === 0;
   const switching = !!localUpload || demoBusy;
   els.saverToggleBtn.disabled = saverActive
     ? (!connected || switching)
@@ -917,6 +921,9 @@ function bindControls() {
   });
   els.saverFade.addEventListener('change', () => {
     sendSaverCommand({ type: 'setSaverOptions', fadeMs: Number(els.saverFade.value) });
+  });
+  els.saverWakeFade.addEventListener('change', () => {
+    sendSaverCommand({ type: 'setSaverOptions', wakeFadeMs: Number(els.saverWakeFade.value) });
   });
 
   refreshUI();

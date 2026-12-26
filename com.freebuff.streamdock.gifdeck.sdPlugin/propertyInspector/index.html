@@ -164,6 +164,17 @@
         <input type="number" id="saverScreenOff" min="0" max="1440" step="1" value="15" inputmode="numeric" disabled>
         <span class="chk-sub">0 = never. While the screensaver runs, all 15 keys turn black (the backlight stays on). Tap a deck key to bring the screensaver back.</span>
       </div>
+      <div class="field">
+        <label for="saverWakeFade">Fade in when tapping to wake</label>
+        <select id="saverWakeFade" disabled>
+          <option value="0" selected>Off</option>
+          <option value="250">0.25 seconds</option>
+          <option value="500">0.5 seconds</option>
+          <option value="1000">1 second</option>
+          <option value="2000">2 seconds</option>
+        </select>
+        <span class="chk-sub">After a tap wakes the dark screen, the picture starts black and fades in over this time. Off by default. Requires a screen-off time above 0.</span>
+      </div>
       <button type="button" class="file-btn" id="saverAddBtn" disabled>
         <svg class="file-icon" viewBox="0 0 24 24" aria-hidden="true">
           <rect x="3" y="4" width="18" height="16" rx="3" fill="none" stroke="currentColor" stroke-width="1.8"/>

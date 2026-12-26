@@ -823,7 +823,7 @@ async function testPiClientErrors() {
     initElements(); bindControls();
     const oneItem = [{ id: 'a', name: 'One.png', kind: 'image', format: 'png', width: 96, height: 64, frames: 1, durationMs: 0 }];
     const base = {
-      phase: 'ready', version: '1.5.0', paused: false, canPause: true, error: '', note: '', uploadBusy: false,
+      phase: 'ready', version: '1.6.0', paused: false, canPause: true, error: '', note: '', uploadBusy: false,
       coverage: { cols: 5, rows: 3, total: 15, used: 15, keys: [], missing: [] },
       gif: { name: 'Demo animation', demo: true, kind: 'gif', width: 400, height: 224, frames: 48, durationMs: 3200, bytes: 0 },
       options: { speed: 1, fit: 'fill', gaps: true },
@@ -831,7 +831,7 @@ async function testPiClientErrors() {
         active: false, running: false, items: oneItem, intervalSec: 60, autoStart: true, autoStartBlocked: false,
         idleMinutes: 2, idleArmed: true, idleRemainingMs: 65000, pressCount: 0, maxItems: 200, index: -1, nextChangeMs: 0,
         screenOffMinutes: 15, maxScreenOffMinutes: 1440, displayOff: false, screenOffInMs: 30000,
-        fadeMs: 500, fadeChoices: [0, 250, 500, 1000, 2000],
+        fadeMs: 500, wakeFadeMs: 0, fadeChoices: [0, 250, 500, 1000, 2000],
       },
     };
     applyStatus(base);
@@ -843,6 +843,17 @@ async function testPiClientErrors() {
     out.fadeSent = window.__sent.length ? window.__sent[window.__sent.length - 1].payload : null;
     applyStatus({ ...base, screensaver: { ...base.screensaver, fadeMs: 1234 } });
     out.fadeFallback = els.saverFade.value;
+    applyStatus(base);
+    out.wakeFadeValue = els.saverWakeFade.value;
+    out.wakeFadeDisabled = els.saverWakeFade.disabled;
+    window.__sent = [];
+    els.saverWakeFade.value = '1000';
+    if (els.saverWakeFade._listeners && els.saverWakeFade._listeners.change) els.saverWakeFade._listeners.change();
+    out.wakeFadeSent = window.__sent.length ? window.__sent[window.__sent.length - 1].payload : null;
+    applyStatus({ ...base, screensaver: { ...base.screensaver, wakeFadeMs: 777 } });
+    out.wakeFadeFallback = els.saverWakeFade.value;
+    applyStatus({ ...base, screensaver: { ...base.screensaver, screenOffMinutes: 0 } });
+    out.wakeFadeDisabledNever = els.saverWakeFade.disabled;
     applyStatus(base);
     out.autoChecked = els.saverAutoStart.checked;
     out.autoDisabled = els.saverAutoStart.disabled;
@@ -938,6 +949,12 @@ async function testPiClientErrors() {
   eq(result.fadeSent && result.fadeSent.type, 'setSaverOptions', 'changing fade time sends setSaverOptions');
   eq(result.fadeSent && result.fadeSent.fadeMs, 1000, 'PI sends the chosen fade time');
   eq(result.fadeFallback, '500', 'PI falls back to 0.5 seconds for an invalid fade value');
+  eq(result.wakeFadeValue, '0', 'PI shows wake fade off by default');
+  eq(result.wakeFadeDisabled, false, 'PI enables wake fade when ready');
+  eq(result.wakeFadeSent && result.wakeFadeSent.type, 'setSaverOptions', 'changing wake fade sends setSaverOptions');
+  eq(result.wakeFadeSent && result.wakeFadeSent.wakeFadeMs, 1000, 'PI sends the chosen wake fade time');
+  eq(result.wakeFadeFallback, '0', 'PI falls back to Off for an invalid wake fade value');
+  eq(result.wakeFadeDisabledNever, true, 'PI disables wake fade when screen off is Never');
   check(/Screen is off/.test(result.sleepMain) && /Tap any deck key/.test(result.sleepSub), 'PI explains that the screen is off and how to wake it');
   check(/Tap the GIF Deck key/.test(result.sleepSubFallback), 'PI asks for a GIF Deck key when only that key is covered');
 }
@@ -1037,7 +1054,7 @@ function spawnPlugin({ pluginDir, dataDir, tmpRoot, host, saverMs, idleMs, takeo
     '-registerEvent', 'registerPlugin',
     '-info', JSON.stringify({
       application: { platform: 'windows', version: '3.10.206.1103', language: 'en' },
-      plugin: { uuid: PLUGIN_UUID, version: '1.5.0' },
+      plugin: { uuid: PLUGIN_UUID, version: '1.6.0' },
       devices: [
         { id: 'CN001V3Device', name: 'CN001V3Device', size: { columns: 5, rows: 3 }, type: 2 },
       ],
@@ -1222,7 +1239,7 @@ async function main() {
         'ready demo status', 0, 30000
       );
       checkPiRouting(host, PI_ACTION_RUN1, appearFrom, 'initial panel');
-      eq(status.version, '1.5.0', 'status version');
+      eq(status.version, '1.6.0', 'status version');
       eq(status.gif.kind, 'gif', 'demo status kind');
       eq(status.gif.format, 'gif', 'demo status format');
       eq(status.main.name, 'Demo animation', 'main name');
@@ -1237,6 +1254,8 @@ async function main() {
       eq(status.screensaver.autoStartBlocked, false, 'auto-start is not blocked by default');
       eq(status.screensaver.idleMinutes, 2, 'default idle time is 2 minutes');
       eq(status.screensaver.idleMinutesChoices.join(','), '1,2,3,4,5', 'idle minute choices');
+      eq(status.screensaver.fadeMs, 500, 'default fade time is 0.5 seconds');
+      eq(status.screensaver.wakeFadeMs, 0, 'default wake fade is off');
       eq(status.screensaver.idleArmed, false, 'no idle timer before GIF keys appear');
       eq(status.screensaver.pressCount, 0, 'no stop presses at start');
       eq(status.screensaver.pressesToStop, 2, 'two presses stop the screensaver');
@@ -1490,7 +1509,7 @@ async function main() {
       const stateFile = path.join(dataDir, 'state.json');
       check(fs.existsSync(stateFile), 'state.json exists');
       const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-      eq(state.version, 5, 'state version');
+      eq(state.version, 6, 'state version');
       eq(state.saver.running, false, 'state saver running');
       eq(state.saver.intervalSec, 60, 'state saver interval');
       eq(state.saver.autoStart, true, 'state saver auto-start');
@@ -1608,7 +1627,8 @@ async function main() {
       checkPiRouting(host, PI_ACTION_RUN1, stepFrom, 'playlist uploads');
 
       const state = JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8'));
-      eq(state.version, 5, 'state version 5');
+      eq(state.version, 6, 'state version 6');
+      eq(state.saver.wakeFadeMs, 0, 'state wake fade defaults to off');
       eq(state.saver.running, false, 'state saver not running');
       eq(state.saver.items.length, 3, 'state playlist count');
       eq(state.saver.items.map((i) => i.id).join(','), [gifItemId, pngItemId, jpgItemId].join(','), 'state playlist ids');
@@ -2000,7 +2020,7 @@ async function main() {
 
     await step('Restart restores saved state and resumes the running screensaver', async () => {
       const preRestartState = JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8'));
-      eq(preRestartState.version, 5, 'state before restart is version 5');
+      eq(preRestartState.version, 6, 'state before restart is version 6');
       eq(preRestartState.saver.running, true, 'state before restart has saver running');
       host.closePi(PI_ACTION_RUN1);
       await sleep(40);
@@ -2284,7 +2304,7 @@ async function main() {
             (s) => s.phase === 'ready' && s.gif && s.gif.name === 'Legacy Clip.gif' && s.options.fit === 'fit' && s.options.gaps === false && s.options.speed === 1.5,
             'legacy GIF restored', appearFrom, 10000
           );
-          eq(status.version, '1.5.0', 'legacy status version');
+          eq(status.version, '1.6.0', 'legacy status version');
           eq(status.gif.demo, false, 'legacy GIF kept');
           eq(status.gif.frames, 12, 'legacy GIF frames');
           eq(status.gif.durationMs, 12 * Math.max(33, Math.round(100 / 1.5)), 'legacy speed applied');
@@ -2295,15 +2315,16 @@ async function main() {
           eq(status.screensaver.idleMinutes, 2, 'legacy saver gets a 2 minute idle time');
           eq(status.screensaver.screenOffMinutes, 15, 'legacy saver gets a 15 minute screen-off time');
           eq(status.screensaver.fadeMs, 500, 'legacy saver gets a 0.5 second fade time');
+          eq(status.screensaver.wakeFadeMs, 0, 'legacy saver gets wake fade off');
           eq(status.screensaver.fadeChoices.join(','), '0,250,500,1000,2000', 'fade choices are reported');
           checkPiRouting(legacyHost, 'pi-legacy-1', appearFrom, 'legacy panel');
           check(
-            legacyHost.log.slice(from).some((m) => m.event === 'setGlobalSettings' && m.payload && m.payload.version === 5 &&
+            legacyHost.log.slice(from).some((m) => m.event === 'setGlobalSettings' && m.payload && m.payload.version === 6 &&
               m.payload.gifId === savedId && m.payload.saver && Array.isArray(m.payload.saver.items)),
-            'version 1 global settings upgraded to version 5'
+            'version 1 global settings upgraded to version 6'
           );
           const disk = JSON.parse(fs.readFileSync(path.join(legacyDir, 'state.json'), 'utf8'));
-          eq(disk.version, 5, 'legacy state.json upgraded to version 5');
+          eq(disk.version, 6, 'legacy state.json upgraded to version 6');
           eq(disk.gifId, savedId, 'legacy state gifId kept');
           eq(disk.options.speed, 1.5, 'legacy state speed kept');
           eq(disk.options.fit, 'fit', 'legacy state fit kept');
@@ -2312,6 +2333,7 @@ async function main() {
           eq(disk.saver.idleMinutes, 2, 'legacy state gets a 2 minute idle time');
           eq(disk.saver.screenOffMinutes, 15, 'legacy state gets a 15 minute screen-off time');
           eq(disk.saver.fadeMs, 500, 'legacy state gets a 0.5 second fade time');
+          eq(disk.saver.wakeFadeMs, 0, 'legacy state gets wake fade off');
           eq(fs.readdirSync(path.join(legacyDir, 'gifs')).join(','), `${savedId}.gif`, 'legacy GIF file kept');
         } finally {
           try { legacyHost.closePi('pi-legacy-1'); } catch (_) { /* ignore */ }
@@ -2357,12 +2379,14 @@ async function main() {
           eq(status.screensaver.idleMinutes, 2, 'version 2 state gets a 2 minute idle time');
           eq(status.screensaver.screenOffMinutes, 15, 'version 2 state gets a 15 minute screen-off time');
           eq(status.screensaver.fadeMs, 500, 'version 2 state gets a 0.5 second fade time');
+          eq(status.screensaver.wakeFadeMs, 0, 'version 2 state gets wake fade off');
           const capDisk = JSON.parse(fs.readFileSync(path.join(legacyDir, 'state.json'), 'utf8'));
-          eq(capDisk.version, 5, 'version 2 state.json upgraded to version 5');
+          eq(capDisk.version, 6, 'version 2 state.json upgraded to version 6');
           eq(capDisk.saver.autoStart, true, 'version 2 disk state gets auto-start on');
           eq(capDisk.saver.idleMinutes, 2, 'version 2 disk state gets a 2 minute idle time');
           eq(capDisk.saver.screenOffMinutes, 15, 'version 2 disk state gets a 15 minute screen-off time');
           eq(capDisk.saver.fadeMs, 500, 'version 2 disk state gets a 0.5 second fade time');
+          eq(capDisk.saver.wakeFadeMs, 0, 'version 2 disk state gets wake fade off');
           eq(fs.readdirSync(mediaDir).length, 200, 'all 200 playlist files kept');
           const errFrom = legacyHost.log.length;
           legacyHost.sendToPlugin({ type: 'uploadStart', uploadId: 'cap-over', name: 'One Too Many.png', size: pngFixture.length, target: 'playlist' });
@@ -2922,6 +2946,10 @@ async function main() {
         );
         eq(status.screensaver.fadeMs, 500, 'saved fade time is 0.5 seconds');
         eq(status.screensaver.fadeChoices.join(','), '0,250,500,1000,2000', 'fade choices are reported');
+        eq(status.screensaver.wakeFadeMs, 0, 'version 5 state gets wake fade off');
+        const fadeDisk0 = JSON.parse(fs.readFileSync(path.join(fadeDir, 'state.json'), 'utf8'));
+        eq(fadeDisk0.version, 6, 'version 5 state.json upgraded to version 6');
+        eq(fadeDisk0.saver.wakeFadeMs, 0, 'version 5 disk state gets wake fade off');
 
         // Invalid fade times are rejected and leave the saved value alone.
         from = fadeHost.log.length;
@@ -3169,9 +3197,11 @@ async function main() {
         eq(status.screensaver.screenOffMinutes, 15, 'saved screen-off time is 15 minutes');
         eq(status.screensaver.maxScreenOffMinutes, 1440, 'screen-off limit is 24 hours');
         eq(status.screensaver.fadeMs, 500, 'version 4 state gets a 0.5 second fade time');
+        eq(status.screensaver.wakeFadeMs, 0, 'version 4 state gets wake fade off');
         const offDisk = JSON.parse(fs.readFileSync(path.join(offDir, 'state.json'), 'utf8'));
-        eq(offDisk.version, 5, 'version 4 state.json upgraded to version 5');
+        eq(offDisk.version, 6, 'version 4 state.json upgraded to version 6');
         eq(offDisk.saver.fadeMs, 500, 'version 4 disk state gets a 0.5 second fade time');
+        eq(offDisk.saver.wakeFadeMs, 0, 'version 4 disk state gets wake fade off');
         eq(status.screensaver.displayOff, false, 'screen is on before the screensaver starts');
         eq(status.screensaver.screenOffInMs, 0, 'no screen-off countdown while the screensaver is off');
 
@@ -3331,6 +3361,329 @@ async function main() {
       } finally {
         await stopChild(offChild);
         await offHost.stop();
+      }
+    });
+
+    await step('Wake fade: an optional fade-in when a tap wakes a dark screensaver', async () => {
+      const wakeDir = path.join(tmpRoot, 'wakeFadeData');
+      fs.mkdirSync(path.join(wakeDir, 'media'), { recursive: true });
+      fs.mkdirSync(path.join(wakeDir, 'gifs'), { recursive: true });
+      fs.writeFileSync(path.join(wakeDir, 'media', `${pngItemId}.png`), pngFixture);
+      const wakeState = {
+        version: 6, gifId: '', gifName: 'Demo animation', gifSize: 0,
+        options: { fit: 'fill', gaps: true, speed: 1 },
+        saver: {
+          running: false, intervalSec: 60, autoStart: false, idleMinutes: 2,
+          screenOffMinutes: 15, fadeMs: 0, wakeFadeMs: 0,
+          items: [
+            { id: pngItemId, name: 'Blue Pattern.png', kind: 'image', format: 'png', size: pngFixture.length, width: 96, height: 64, frames: 1, durationMs: 0 },
+          ],
+        },
+      };
+      fs.writeFileSync(path.join(wakeDir, 'state.json'), JSON.stringify(wakeState));
+      const wakeHost = new MockHost();
+      await wakeHost.start();
+      let wakeChild = null;
+      try {
+        const startFrom = wakeHost.log.length;
+        wakeChild = spawnPlugin({ pluginDir, dataDir: wakeDir, tmpRoot, host: wakeHost, saverMs: 8000, idleMs: 3600000, screenOffMs: 1500 });
+        await wakeHost.waitFor((m) => m.event === 'registerPlugin' && m.uuid === PLUGIN_UUID, 'registerPlugin wake fade host', startFrom, 8000);
+        await wakeHost.waitFor((m) => m.event === 'getGlobalSettings', 'getGlobalSettings wake fade host', startFrom, 3000);
+        wakeHost.sendGlobalSettings(wakeState);
+        const piFrom = wakeHost.log.length;
+        wakeHost.openPi('pi-wakefade-1');
+        wakeHost.sendToPlugin({ type: 'getStatus' });
+        await wakeHost.waitForStatus((s) => s.phase === 'ready' && s.coverage.used === 0, 'wake fade host ready', piFrom, 30000);
+        const infoWake = new Set();
+        let from = wakeHost.log.length;
+        appearRun(wakeHost, 'wakefade', infoWake);
+        let status = await wakeHost.waitForStatus((s) => s.phase === 'ready' && s.coverage.used === 15, 'wake fade host 15 keys', from, 15000);
+        eq(status.screensaver.fadeMs, 0, 'GIF-change fade stays off in the wake fade host');
+        eq(status.screensaver.wakeFadeMs, 0, 'wake fade starts off');
+        const keyCtx = 'wakefade-key-0-0';
+        const wakeImgs = (sliceFrom) => wakeHost.log.slice(sliceFrom)
+          .filter((m) => m.event === 'setImage' && m.context === keyCtx);
+        const startAndWaitDark = async (label) => {
+          const turn = wakeHost.log.length;
+          wakeHost.sendToPlugin({ type: 'startScreensaver' });
+          await wakeHost.waitForStatus(
+            (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.currentId === pngItemId && s.screensaver.displayOff === false,
+            label + ' saver ready', turn, 8000
+          );
+          await wakeHost.waitForStatus(
+            (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.displayOff === true,
+            label + ' screen off', turn, 6000
+          );
+        };
+
+        // Invalid wake fade values are rejected and leave the saved value alone.
+        from = wakeHost.log.length;
+        wakeHost.sendToPlugin({ type: 'setSaverOptions', wakeFadeMs: 700 });
+        const wakeErr = await wakeHost.waitFor(
+          (m) => m.event === 'sendToPropertyInspector' && m.payload && m.payload.type === 'error',
+          'invalid wake fade error', from, 3000
+        );
+        check(/wake fade/i.test(wakeErr.payload.message), 'invalid wake fade error explains the choices');
+        from = wakeHost.log.length;
+        wakeHost.sendToPlugin({ type: 'getStatus' });
+        status = await wakeHost.waitForStatus((s) => s.phase === 'ready', 'status after invalid wake fade', from, 3000);
+        eq(status.screensaver.wakeFadeMs, 0, 'invalid wake fade leaves it Off');
+        eq(JSON.parse(fs.readFileSync(path.join(wakeDir, 'state.json'), 'utf8')).saver.wakeFadeMs, 0, 'invalid wake fade does not change saved state');
+
+        // Off by default: tap wake paints the full picture in one step.
+        await startAndWaitDark('default off');
+        from = wakeHost.log.length;
+        wakeHost.send({ event: 'keyDown', action: TILE_UUID, context: keyCtx, payload: {} });
+        wakeHost.send({ event: 'keyUp', action: TILE_UUID, context: keyCtx, payload: {} });
+        status = await wakeHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.displayOff === false && s.screensaver.pressCount === 0,
+          'tap wakes with wake fade off', from, 4000
+        );
+        let imgs = wakeImgs(from);
+        eq(imgs.length, 1, 'wake fade Off paints the picture in one step');
+        check(meanDataUrlRgb(imgs[0].payload.image) > 10, 'wake fade Off paints the full-brightness picture at once');
+        eq(wakeHost.log.slice(from).filter((m) => m.event === 'setImage' && infoWake.has(m.context)).length, 0, 'wake fade Off never paints info slots');
+
+        // Choose 0.5 seconds and save it; it works even with the GIF-change fade off.
+        from = wakeHost.log.length;
+        wakeHost.sendToPlugin({ type: 'setSaverOptions', wakeFadeMs: 500 });
+        status = await wakeHost.waitForStatus((s) => s.screensaver.wakeFadeMs === 500, 'wake fade 0.5 seconds', from, 3000);
+        eq(JSON.parse(fs.readFileSync(path.join(wakeDir, 'state.json'), 'utf8')).saver.wakeFadeMs, 500, 'wake fade 0.5 seconds persisted');
+        await wakeHost.waitForStatus(
+          (s) => s.screensaver.active === true && s.screensaver.displayOff === true,
+          'screen off before wake fade', from, 6000
+        );
+        from = wakeHost.log.length;
+        wakeHost.send({ event: 'keyDown', action: TILE_UUID, context: keyCtx, payload: {} });
+        await waitUntil(() => wakeImgs(from).length >= 14, 2500, 'wake fade steps');
+        await sleep(120);
+        wakeHost.send({ event: 'keyUp', action: TILE_UUID, context: keyCtx, payload: {} });
+        imgs = wakeImgs(from);
+        const means = imgs.map((m) => meanDataUrlRgb(m.payload.image));
+        check(means.length >= 8, 'wake fade paints many brightness steps');
+        check(means[0] < 1, 'wake fade starts black after the tap');
+        let rising = 0;
+        for (let i = 1; i < means.length; i++) if (means[i] > means[i - 1] + 0.5) rising++;
+        check(rising >= 3, 'wake fade brightens step by step');
+        check(means[means.length - 1] > 10, 'wake fade ends on the full-brightness picture');
+        check(means[1] < means[means.length - 1] * 0.5, 'second wake fade step stays far below full brightness');
+        check(imgs[imgs.length - 1]._at - imgs[0]._at >= 350, 'wake fade takes about the chosen half second');
+        eq(wakeHost.log.slice(from).filter((m) => m.event === 'setImage' && infoWake.has(m.context)).length, 0, 'wake fade never paints info slots');
+        await sleep(300);
+        from = wakeHost.log.length;
+        wakeHost.sendToPlugin({ type: 'getStatus' });
+        status = await wakeHost.waitForStatus(() => true, 'status after wake fade', from, 3000);
+        eq(status.screensaver.active, true, 'wake fade keeps the screensaver running');
+        eq(status.screensaver.displayOff, false, 'wake fade leaves the screen on');
+        eq(status.screensaver.pressCount, 0, 'the waking tap is not counted as a stop press during wake fade');
+        check(status.screensaver.screenOffInMs > 0, 'screen-off countdown restarts after wake fade');
+        check(status.screensaver.nextChangeMs > 0, 'playlist countdown runs after wake fade');
+
+        // Changing screen-off to Never wakes at once, without the tap fade.
+        await wakeHost.waitForStatus(
+          (s) => s.screensaver.active === true && s.screensaver.displayOff === true,
+          'screen off before settings wake', from, 6000
+        );
+        const settingsFrom = wakeHost.log.length;
+        wakeHost.sendToPlugin({ type: 'setSaverOptions', screenOffMinutes: 0 });
+        status = await wakeHost.waitForStatus(
+          (s) => s.screensaver.active === true && s.screensaver.screenOffMinutes === 0 && s.screensaver.displayOff === false,
+          'Never wakes with wake fade on', settingsFrom, 4000
+        );
+        await sleep(120);
+        const settingsImgs = wakeImgs(settingsFrom);
+        eq(settingsImgs.length, 1, 'settings wake paints the picture in one step, not the tap fade');
+        check(meanDataUrlRgb(settingsImgs[0].payload.image) > 10, 'settings wake paints full brightness at once');
+        eq(status.screensaver.wakeFadeMs, 500, 'Never wake keeps the wake fade setting');
+
+        from = wakeHost.log.length;
+        wakeHost.sendToPlugin({ type: 'stopScreensaver' });
+        await wakeHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === false && s.gif && s.gif.demo === true,
+          'wake fade saver stopped', from, 10000
+        );
+        eq(wakeHost.log.slice(from).filter((m) => m.event === 'setImage' && infoWake.has(m.context)).length, 0, 'wake fade steps never paint info slots');
+        eq(wakeHost.piRoutingErrors.length, 0, 'no PI routing errors in the wake fade host');
+        eq(wakeHost.protocolError, null, 'no protocol errors in the wake fade host');
+        wakeHost.closePi('pi-wakefade-1');
+      } finally {
+        await stopChild(wakeChild);
+        await wakeHost.stop();
+      }
+    });
+
+    await step('Wake fade on an animated GIF: frozen frame, resume, and mid-fade cancellations', async () => {
+      const wakeGifDir = path.join(tmpRoot, 'wakeGifData');
+      fs.mkdirSync(path.join(wakeGifDir, 'media'), { recursive: true });
+      fs.mkdirSync(path.join(wakeGifDir, 'gifs'), { recursive: true });
+      const wakeGifPalette = [0xff0000, 0x00ff00, 0x0000ff, 0xffff00, 0xff00ff, 0x00ffff, 0xffffff, 0x000000];
+      const wakeGif = makeGif({
+        width: 160, height: 96, palette: wakeGifPalette, loop: 0,
+        frames: wakeGifPalette.slice(0, 5).map((_, i) => ({ pixels: Buffer.alloc(160 * 96, i), delay: 40, disposal: 1 })),
+      });
+      const wakeGifId = crypto.createHash('sha256').update(wakeGif).digest('hex').slice(0, 24);
+      fs.writeFileSync(path.join(wakeGifDir, 'media', `${wakeGifId}.gif`), wakeGif);
+      fs.writeFileSync(path.join(wakeGifDir, 'media', `${pngItemId}.png`), pngFixture);
+      const wakeGifItem = {
+        id: wakeGifId, name: 'Slow Color.gif', kind: 'gif', format: 'gif', size: wakeGif.length,
+        width: 160, height: 96, frames: 5, durationMs: 2000,
+      };
+      const wakePngItem = {
+        id: pngItemId, name: 'Blue Pattern.png', kind: 'image', format: 'png', size: pngFixture.length,
+        width: 96, height: 64, frames: 1, durationMs: 0,
+      };
+      const wakeGifState = {
+        version: 6, gifId: '', gifName: 'Demo animation', gifSize: 0,
+        options: { fit: 'fill', gaps: true, speed: 1 },
+        saver: {
+          running: false, intervalSec: 60, autoStart: false, idleMinutes: 2,
+          screenOffMinutes: 15, fadeMs: 0, wakeFadeMs: 500, items: [wakeGifItem, wakePngItem],
+        },
+      };
+      fs.writeFileSync(path.join(wakeGifDir, 'state.json'), JSON.stringify(wakeGifState));
+      const wakeGifHost = new MockHost();
+      await wakeGifHost.start();
+      let wakeGifChild = null;
+      try {
+        const startFrom = wakeGifHost.log.length;
+        wakeGifChild = spawnPlugin({ pluginDir, dataDir: wakeGifDir, tmpRoot, host: wakeGifHost, saverMs: 8000, idleMs: 3600000, screenOffMs: 1400 });
+        await wakeGifHost.waitFor((m) => m.event === 'registerPlugin' && m.uuid === PLUGIN_UUID, 'registerPlugin wake GIF host', startFrom, 8000);
+        await wakeGifHost.waitFor((m) => m.event === 'getGlobalSettings', 'getGlobalSettings wake GIF host', startFrom, 3000);
+        wakeGifHost.sendGlobalSettings(wakeGifState);
+        const piFrom = wakeGifHost.log.length;
+        wakeGifHost.openPi('pi-wakegif-1');
+        wakeGifHost.sendToPlugin({ type: 'getStatus' });
+        await wakeGifHost.waitForStatus((s) => s.phase === 'ready' && s.coverage.used === 0, 'wake GIF host ready', piFrom, 30000);
+        const infoGif = new Set();
+        let from = wakeGifHost.log.length;
+        appearRun(wakeGifHost, 'wakegif', infoGif);
+        await wakeGifHost.waitForStatus((s) => s.phase === 'ready' && s.coverage.used === 15, 'wake GIF host 15 keys', from, 15000);
+        const keyCtx = 'wakegif-key-2-1';
+        const gifImgs = (sliceFrom) => wakeGifHost.log.slice(sliceFrom)
+          .filter((m) => m.event === 'setImage' && m.context === keyCtx);
+        const gifMean = (m) => meanDataUrlRgb(m.payload.image);
+        const startGifAndWaitDark = async (label) => {
+          const turn = wakeGifHost.log.length;
+          wakeGifHost.sendToPlugin({ type: 'startScreensaver' });
+          await wakeGifHost.waitForStatus(
+            (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.index === 0 && s.screensaver.currentId === wakeGifId && s.screensaver.displayOff === false,
+            label + ' GIF saver ready', turn, 10000
+          );
+          await wakeGifHost.waitForStatus(
+            (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.displayOff === true,
+            label + ' screen off', turn, 6000
+          );
+          const before = gifImgs(turn);
+          const nonBlack = before.filter((m) => gifMean(m) > 5);
+          return { frozen: nonBlack[nonBlack.length - 1], nonBlack };
+        };
+
+        // 1. A frozen frame from the middle of the GIF fades in, then the GIF animates again.
+        let info = await startGifAndWaitDark('GIF frozen');
+        check(info.nonBlack.length >= 2, 'the GIF advances before the screen turns off');
+        check(info.frozen && info.nonBlack[0].payload.image !== info.frozen.payload.image, 'the frozen GIF frame is a non-zero frame');
+        from = wakeGifHost.log.length;
+        wakeGifHost.send({ event: 'keyDown', action: TILE_UUID, context: keyCtx, payload: {} });
+        wakeGifHost.send({ event: 'keyUp', action: TILE_UUID, context: keyCtx, payload: {} });
+        await waitUntil(() => gifImgs(from).length >= 14, 2500, 'GIF wake fade steps');
+        await sleep(150);
+        let imgs = gifImgs(from);
+        check(gifMean(imgs[0]) < 1, 'GIF wake fade starts black');
+        eq(imgs[imgs.length - 1].payload.image, info.frozen.payload.image, 'wake fade ends on the frozen GIF frame');
+        let gifRising = 0;
+        for (let i = 1; i < imgs.length; i++) if (gifMean(imgs[i]) > gifMean(imgs[i - 1]) + 0.5) gifRising++;
+        check(gifRising >= 3, 'GIF wake fade brightens step by step');
+        const resumeFrom = imgs.length;
+        await waitUntil(() => gifImgs(from).slice(resumeFrom).some((m) => gifMean(m) > 5 && m.payload.image !== info.frozen.payload.image), 2500, 'GIF animation resumes after wake fade');
+        check(true, 'GIF animation resumes after the wake fade ends');
+        from = wakeGifHost.log.length;
+        wakeGifHost.sendToPlugin({ type: 'stopScreensaver' });
+        await wakeGifHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === false && s.gif && s.gif.demo === true,
+          'GIF wake fade saver stopped', from, 10000
+        );
+
+        // 2. The screen turns off again during a 2 s wake fade: the fade stops and never reaches the full frame.
+        from = wakeGifHost.log.length;
+        wakeGifHost.sendToPlugin({ type: 'setSaverOptions', wakeFadeMs: 2000 });
+        await wakeGifHost.waitForStatus((s) => s.screensaver.wakeFadeMs === 2000, 'wake fade 2 seconds', from, 3000);
+        info = await startGifAndWaitDark('dark again');
+        const frozenAgain = info.frozen;
+        from = wakeGifHost.log.length;
+        wakeGifHost.send({ event: 'keyDown', action: TILE_UUID, context: keyCtx, payload: {} });
+        wakeGifHost.send({ event: 'keyUp', action: TILE_UUID, context: keyCtx, payload: {} });
+        await wakeGifHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.displayOff === true && s.screensaver.wakeFadeMs === 2000,
+          'screen turns off again during wake fade', from, 5000
+        );
+        imgs = gifImgs(from);
+        check(gifMean(imgs[0]) < 1, '2 s wake fade starts black');
+        check(imgs.filter((m) => gifMean(m) > 0.5).length >= 3, 'partial wake fade steps paint before the screen turns off again');
+        check(!imgs.some((m) => m.payload.image === frozenAgain.payload.image), 'the interrupted wake fade never reaches the full frozen frame');
+        check(gifMean(imgs[imgs.length - 1]) < 1, 'the screen turns black again at the end of the interrupted fade');
+        const countAtDark = imgs.length;
+        await sleep(800);
+        eq(gifImgs(from).length, countAtDark, 'no wake fade step arrives after the screen turns off again');
+        from = wakeGifHost.log.length;
+        wakeGifHost.sendToPlugin({ type: 'stopScreensaver' });
+        await wakeGifHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === false && s.screensaver.displayOff === false && s.gif && s.gif.demo === true,
+          'dark again saver stopped', from, 10000
+        );
+
+        // 3. A double-click during the wake fade stops the screensaver and cancels the fade.
+        info = await startGifAndWaitDark('double-click mid-fade');
+        const frozenClick = info.frozen;
+        from = wakeGifHost.log.length;
+        wakeGifHost.send({ event: 'keyDown', action: TILE_UUID, context: keyCtx, payload: {} });
+        wakeGifHost.send({ event: 'keyUp', action: TILE_UUID, context: keyCtx, payload: {} });
+        await sleep(350); // past the wake guard, still early in the 2 s fade
+        await waitUntil(() => gifImgs(from).length >= 3, 1000, 'GIF wake fade steps before double-click');
+        wakeGifHost.send({ event: 'keyUp', action: TILE_UUID, context: keyCtx, payload: {} });
+        await wakeGifHost.waitForStatus((s) => s.screensaver.active === true && s.screensaver.pressCount === 1, 'mid-fade first click', from, 3000);
+        const stopClickFrom = wakeGifHost.log.length;
+        wakeGifHost.send({ event: 'keyUp', action: TILE_UUID, context: keyCtx, payload: {} });
+        let status = await wakeGifHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === false && s.screensaver.displayOff === false && s.gif && s.gif.demo === true,
+          'double-click stops during wake fade', stopClickFrom, 10000
+        );
+        eq(status.screensaver.pressCount, 0, 'double-click stop clears the press count during wake fade');
+        imgs = gifImgs(from);
+        check(!imgs.some((m) => m.payload.image === frozenClick.payload.image), 'double-click mid-fade stops the fade before the full frozen frame');
+        check(gifMean(imgs[imgs.length - 1]) > 10, 'double-click mid-fade paints the main GIF at full brightness');
+
+        // 4. Removing the current playlist item during the wake fade rebuilds the next item and cancels the fade.
+        info = await startGifAndWaitDark('remove item mid-fade');
+        const frozenRemove = info.frozen;
+        from = wakeGifHost.log.length;
+        wakeGifHost.send({ event: 'keyDown', action: TILE_UUID, context: keyCtx, payload: {} });
+        wakeGifHost.send({ event: 'keyUp', action: TILE_UUID, context: keyCtx, payload: {} });
+        await waitUntil(() => gifImgs(from).length >= 3, 1000, 'GIF wake fade steps before rebuild');
+        wakeGifHost.sendToPlugin({ type: 'removeSaverItem', id: wakeGifId });
+        status = await wakeGifHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.items.length === 1 && s.screensaver.currentId === pngItemId && s.screensaver.displayOff === false,
+          'removing the current item rebuilds the PNG during wake fade', from, 10000
+        );
+        eq(status.screensaver.wakeFadeMs, 2000, 'removing the current item keeps the wake fade setting');
+        imgs = gifImgs(from);
+        check(!imgs.some((m) => m.payload.image === frozenRemove.payload.image), 'rebuild mid-fade cancels the GIF wake fade before the full frame');
+        check(gifMean(imgs[imgs.length - 1]) > 10, 'rebuild mid-fade paints the next playlist image at full brightness');
+        const countAfterRebuild = imgs.length;
+        await sleep(250);
+        eq(gifImgs(from).length, countAfterRebuild, 'no cancelled GIF fade step arrives after the rebuild');
+        from = wakeGifHost.log.length;
+        wakeGifHost.sendToPlugin({ type: 'stopScreensaver' });
+        await wakeGifHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === false && s.gif && s.gif.demo === true,
+          'wake GIF saver stopped', from, 10000
+        );
+        eq(wakeGifHost.log.slice(startFrom).filter((m) => m.event === 'setImage' && infoGif.has(m.context)).length, 0, 'wake fade GIF and cancellation runs never paint info slots');
+        eq(wakeGifHost.piRoutingErrors.length, 0, 'no PI routing errors in the wake GIF host');
+        eq(wakeGifHost.protocolError, null, 'no protocol errors in the wake GIF host');
+        wakeGifHost.closePi('pi-wakegif-1');
+      } finally {
+        await stopChild(wakeGifChild);
+        await wakeGifHost.stop();
       }
     });
 
