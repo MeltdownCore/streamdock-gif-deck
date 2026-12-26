@@ -130,6 +130,17 @@
           <button type="button" class="btn saver-toggle" id="saverToggleBtn" aria-labelledby="saverLoopLabel saverToggleBtn" aria-pressed="false" disabled>Start screensaver</button>
         </div>
       </div>
+      <div class="field">
+        <label for="saverFade">Fade when the GIF changes</label>
+        <select id="saverFade" disabled>
+          <option value="0">Off</option>
+          <option value="250">0.25 seconds</option>
+          <option value="500" selected>0.5 seconds</option>
+          <option value="1000">1 second</option>
+          <option value="2000">2 seconds</option>
+        </select>
+        <span class="chk-sub">Fades out to black, then fades in, when a different GIF or image appears. Also applies when the main GIF changes.</span>
+      </div>
       <div class="saver-auto">
         <label class="check">
           <input type="checkbox" id="saverAutoStart" checked disabled>

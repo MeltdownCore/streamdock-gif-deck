@@ -6,6 +6,7 @@ const MAX_UPLOAD = 32 * 1024 * 1024;
 const CHUNK_SIZE = 48 * 1024;
 const DEFAULT_MAX_ITEMS = 200;
 const INTERVAL_SECS = [30, 60, 120, 300];
+const FADE_VALUES = [0, 250, 500, 1000, 2000];
 
 let ws = null;
 let uuid = '';
@@ -41,7 +42,7 @@ function initElements() {
     'saverStatePill', 'saverStatusMain', 'saverStatusSub', 'saverInterval', 'saverToggleBtn',
     'saverCount', 'saverEmpty', 'saverList', 'saverAddBtn', 'saverAddBtnText', 'saverFileInput',
     'saverProgress', 'saverProgressBar', 'saverProgressText', 'saverAutoStart', 'saverIdle',
-    'saverScreenOff',
+    'saverScreenOff', 'saverFade',
   ].forEach((id) => { els[id] = $(id); });
 }
 
@@ -493,6 +494,9 @@ function applyStatus(status) {
   const rawScreenOff = Number(ss.screenOffMinutes);
   const screenOffMinutes = Number.isInteger(rawScreenOff) && rawScreenOff >= 0 && rawScreenOff <= 1440 ? rawScreenOff : 15;
   if (document.activeElement !== els.saverScreenOff) els.saverScreenOff.value = String(screenOffMinutes);
+  const rawFade = Number(ss.fadeMs);
+  const fadeMs = FADE_VALUES.includes(rawFade) ? rawFade : 500;
+  if (document.activeElement !== els.saverFade) els.saverFade.value = String(fadeMs);
   if (!demoBusy && !localUpload) {
     els.pauseBtn.textContent = status.paused ? 'Resume' : 'Pause';
     els.pauseBtn.setAttribute('aria-pressed', status.paused ? 'true' : 'false');
@@ -537,6 +541,7 @@ function refreshUI() {
   els.saverAutoStart.disabled = editLocked;
   els.saverIdle.disabled = editLocked || !autoStartOn;
   els.saverScreenOff.disabled = editLocked;
+  els.saverFade.disabled = editLocked;
   const switching = !!localUpload || demoBusy;
   els.saverToggleBtn.disabled = saverActive
     ? (!connected || switching)
@@ -909,6 +914,9 @@ function bindControls() {
     const raw = els.saverScreenOff.value.trim();
     if (raw === '') return;
     sendSaverCommand({ type: 'setSaverOptions', screenOffMinutes: Number(raw) });
+  });
+  els.saverFade.addEventListener('change', () => {
+    sendSaverCommand({ type: 'setSaverOptions', fadeMs: Number(els.saverFade.value) });
   });
 
   refreshUI();

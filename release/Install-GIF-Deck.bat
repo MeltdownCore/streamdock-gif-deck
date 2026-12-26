@@ -1,9 +1,9 @@
 @echo off
 setlocal EnableExtensions
-title GIF Deck 1.4.0 - Installer
+title GIF Deck 1.5.0 - Installer
 
-set "GD_VERSION=1.4.0"
-set "GD_ZIP_URL=https://github.com/MeltdownCore/streamdock-gif-deck/releases/download/v1.4.0/GIF-Deck-Plugin.zip"
+set "GD_VERSION=1.5.0"
+set "GD_ZIP_URL=https://github.com/MeltdownCore/streamdock-gif-deck/releases/download/v1.5.0/GIF-Deck-Plugin.zip"
 set "GD_LOCAL=%~dp0GIF-Deck-Plugin.zip"
 set "GD_DOWNLOAD=%TEMP%\GIF-Deck-Plugin-%GD_VERSION%.zip"
 set "GD_STAGE=%TEMP%\GIF-Deck-Install-%GD_VERSION%"
@@ -12,7 +12,7 @@ set "GD_PLUGIN=%GD_DEST%\com.freebuff.streamdock.gifdeck.sdPlugin"
 set "GD_DOWNLOADED=0"
 
 echo ============================================================
-echo  GIF Deck 1.4.0 - plugin installer for Stream Controller
+echo  GIF Deck 1.5.0 - plugin installer for Stream Controller
 echo ============================================================
 echo.
 echo This updates the GIF Deck PLUGIN. It is not a scene file.
@@ -41,8 +41,8 @@ echo Checking the local GIF-Deck-Plugin.zip ...
 call :extract_check
 if "%GD_RC%"=="0" goto use_local
 echo.
-echo The local GIF-Deck-Plugin.zip is not GIF Deck 1.4.0.
-echo It will be ignored; downloading GIF Deck 1.4.0 instead.
+echo The local GIF-Deck-Plugin.zip is not GIF Deck 1.5.0.
+echo It will be ignored; downloading GIF Deck 1.5.0 instead.
 echo.
 goto download
 
@@ -54,7 +54,7 @@ goto install
 
 :download
 if exist "%GD_DOWNLOAD%" del /f /q "%GD_DOWNLOAD%" >nul 2>&1
-echo Downloading GIF Deck 1.4.0 ...
+echo Downloading GIF Deck 1.5.0 ...
 where curl.exe >nul 2>&1
 if errorlevel 1 goto download_ps
 curl.exe -fL --retry 2 --connect-timeout 20 -o "%GD_DOWNLOAD%" "%GD_ZIP_URL%"
@@ -81,7 +81,7 @@ if not exist "%GD_DEST%" goto dest_failed
 :dest_ready
 if exist "%GD_PLUGIN%" rmdir /s /q "%GD_PLUGIN%"
 if exist "%GD_PLUGIN%" goto locked
-echo Installing GIF Deck 1.4.0 to:
+echo Installing GIF Deck 1.5.0 to:
 echo   "%GD_PLUGIN%"
 echo.
 xcopy "%GD_STAGE%\com.freebuff.streamdock.gifdeck.sdPlugin" "%GD_PLUGIN%\" /E /I /Y /Q >nul
@@ -99,7 +99,7 @@ set "GD_SCENE_OK=0"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%GD_PLUGIN%\extras\Install-Screensaver-Profile.ps1" -ProfileFile "%GD_PLUGIN%\GIF Deck Screensaver.streamDockProfile"
 if not errorlevel 1 set "GD_SCENE_OK=1"
 echo.
-echo GIF Deck 1.4.0 is installed.
+echo GIF Deck 1.5.0 is installed.
 echo Your saved GIF, settings and screensaver playlist are kept.
 echo.
 echo NEXT STEPS
@@ -151,7 +151,7 @@ pause
 exit /b 1
 
 :version_mismatch
-echo [ERROR] The downloaded package is not GIF Deck 1.4.0.
+echo [ERROR] The downloaded package is not GIF Deck 1.5.0.
 echo Run this installer again later.
 echo.
 pause

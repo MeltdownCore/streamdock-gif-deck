@@ -25,9 +25,10 @@ const {
 } = require('./gif-engine');
 const { detectMediaFormat, inspectImage, buildStillFrames } = require('./image-engine');
 const { PNG } = require('pngjs');
+const { encodePngRgb } = require('./png');
 
-const VERSION = '1.4.0';
-const STATE_VERSION = 4;
+const VERSION = '1.5.0';
+const STATE_VERSION = 5;
 const TILE_UUID = 'com.freebuff.streamdock.gifdeck.tile';
 const FALLBACK_PLUGIN_UUID = 'com.freebuff.streamdock.gifdeck';
 const DEMO_NAME = 'Demo animation';
@@ -41,6 +42,10 @@ const SAVER_IDLE_MINUTES = Object.freeze([1, 2, 3, 4, 5]);
 const DEFAULT_SAVER_IDLE_MINUTES = 2;
 const MAX_SAVER_SCREEN_OFF_MINUTES = 1440;
 const DEFAULT_SAVER_SCREEN_OFF_MINUTES = 15;
+const FADE_MS_CHOICES = Object.freeze([0, 250, 500, 1000, 2000]);
+const DEFAULT_SAVER_FADE_MS = 500;
+const FADE_FRAME_MS = 35;
+const FADE_MAX_STEPS = 24;
 const SAVER_PRESSES_TO_STOP = 2;
 const DOUBLE_PRESS_MS = 700;
 const SIGNAL_DEDUPE_MS = 120;
@@ -173,6 +178,7 @@ function freshState() {
       autoStart: true,
       idleMinutes: DEFAULT_SAVER_IDLE_MINUTES,
       screenOffMinutes: DEFAULT_SAVER_SCREEN_OFF_MINUTES,
+      fadeMs: DEFAULT_SAVER_FADE_MS,
       items: [],
     },
   };
@@ -211,6 +217,8 @@ function normalizeSaver(input) {
   const screenOffMinutes = Number.isInteger(screenOff) && screenOff >= 0 && screenOff <= MAX_SAVER_SCREEN_OFF_MINUTES
     ? screenOff
     : DEFAULT_SAVER_SCREEN_OFF_MINUTES;
+  const fade = src.fadeMs === undefined ? DEFAULT_SAVER_FADE_MS : Number(src.fadeMs);
+  const fadeMs = FADE_MS_CHOICES.includes(fade) ? fade : DEFAULT_SAVER_FADE_MS;
   const autoStart = src.autoStart === undefined ? true : !!src.autoStart;
   const items = [];
   const seen = new Set();
@@ -223,7 +231,7 @@ function normalizeSaver(input) {
       if (items.length >= MAX_SAVER_ITEMS) break;
     }
   }
-  return { running: !!src.running && items.length > 0, intervalSec, autoStart, idleMinutes, screenOffMinutes, items };
+  return { running: !!src.running && items.length > 0, intervalSec, autoStart, idleMinutes, screenOffMinutes, fadeMs, items };
 }
 
 function normalizeStored(input) {
@@ -254,7 +262,7 @@ function saveDiskState(snapshot) {
 function loadDiskState() {
   try {
     const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
-    if (parsed && [1, 2, 3, STATE_VERSION].includes(parsed.version)) {
+    if (parsed && [1, 2, 3, 4, STATE_VERSION].includes(parsed.version)) {
       return { state: normalizeStored(parsed), migrated: parsed.version !== STATE_VERSION };
     }
   } catch (_) { /* no state yet */ }
@@ -299,6 +307,9 @@ let displayOff = false;
 let screenOffTimer = null;
 let saverActivityAt = 0;
 let saverRemainingMs = 0;
+let fadeActive = false;
+let fadeTiles = null;
+let fadeBrightness = 0;
 let wakeGuardUntil = 0;
 let wakePressOpen = false;
 let wakePressAt = 0;
@@ -505,6 +516,8 @@ function buildStatus() {
       nextChangeMs: saverOn && saverDueAt ? Math.max(0, saverDueAt - Date.now()) : 0,
       screenOffMinutes: saver.screenOffMinutes,
       maxScreenOffMinutes: MAX_SAVER_SCREEN_OFF_MINUTES,
+      fadeMs: saver.fadeMs,
+      fadeChoices: [...FADE_MS_CHOICES],
       displayOff: saverOn && displayOff,
       screenOffInMs: saverOn && !displayOff && screenOffTimer
         ? Math.max(0, saverActivityAt + screenOffTimeoutMs() - Date.now())
@@ -609,6 +622,13 @@ function paintContext(inst, frameIdx) {
     return true;
   }
   if (inst.tileSize !== panel.tileSize) return false;
+  if (fadeActive && fadeTiles && fadeTiles.length) {
+    const fading = fadeTiles[inst.row * panel.cols + inst.col];
+    if (fading) {
+      sendImage(inst.context, fading);
+      return true;
+    }
+  }
   const frame = frameSet.frames[frameIdx];
   if (!frame) return false;
   const image = frame.tiles[inst.row * panel.cols + inst.col];
@@ -717,6 +737,183 @@ function humanizeError(err) {
     return 'The bundled demo GIF is missing. Reinstall the plugin.';
   }
   return 'Could not prepare this GIF or image. Try a smaller or simpler file.';
+}
+
+// ---------------------------------------------------------------------------
+// Fade out / fade in when a different GIF or image appears
+// ---------------------------------------------------------------------------
+// Each half of a fade is a short series of darkened copies of the current
+// frame, painted to every key. The fade runs only during a rebuild: the old
+// picture fades to black, the new picture is prepared, then it fades in from
+// black. No fade runs while the screen is off or when the same item reloads.
+function clearFadeState() {
+  fadeActive = false;
+  fadeTiles = null;
+  fadeBrightness = 0;
+}
+
+function mediaIdentity(meta) {
+  if (!meta) return '';
+  if (meta.saver) return 'saver:' + (meta.mediaId || meta.gifId || meta.name || '');
+  if (meta.gifId) return 'main:' + meta.gifId;
+  return 'main:demo';
+}
+
+function fadeCurve(t) {
+  const x = Math.max(0, Math.min(1, t));
+  return x * x * (3 - 2 * x);
+}
+
+function decodeFrameTilesForFade(set, frameIdx) {
+  const frame = set && set.frames ? set.frames[frameIdx] : null;
+  if (!frame || !Array.isArray(frame.tiles)) return null;
+  const size = set.panel.tileSize;
+  const raw = new Array(frame.tiles.length);
+  for (let i = 0; i < frame.tiles.length; i++) {
+    const url = frame.tiles[i];
+    if (typeof url !== 'string') return null;
+    const comma = url.indexOf(',');
+    if (comma < 0) return null;
+    const png = PNG.sync.read(Buffer.from(url.slice(comma + 1), 'base64'));
+    if (png.width !== size || png.height !== size) return null;
+    const rgb = new Uint8Array(size * size * 3);
+    const data = png.data;
+    for (let src = 0, dst = 0; src < data.length; src += 4) {
+      rgb[dst++] = data[src];
+      rgb[dst++] = data[src + 1];
+      rgb[dst++] = data[src + 2];
+    }
+    raw[i] = rgb;
+  }
+  return raw;
+}
+
+function buildFadeTileUrls(rawTiles, size, brightness) {
+  const urls = new Array(rawTiles.length);
+  const level = Math.max(0, Math.min(1, brightness));
+  if (level <= 0.001) {
+    const black = blackImageUrl(size);
+    urls.fill(black);
+    return urls;
+  }
+  const lut = new Uint8Array(256);
+  for (let v = 0; v < 256; v++) lut[v] = Math.round(v * level);
+  const rgb = new Uint8Array(size * size * 3);
+  for (let t = 0; t < rawTiles.length; t++) {
+    const src = rawTiles[t];
+    for (let i = 0; i < src.length; i++) rgb[i] = lut[src[i]];
+    // Compression level 1 keeps the short fade steps fast; normal frames use 6.
+    const png = encodePngRgb(size, size, rgb, 1);
+    urls[t] = 'data:image/png;base64,' + png.toString('base64');
+  }
+  return urls;
+}
+
+function fadeStepCount(duration) {
+  return Math.max(2, Math.min(FADE_MAX_STEPS, Math.round(duration / FADE_FRAME_MS)));
+}
+
+function fadeCancelled(seq, handle) {
+  return seq !== buildSeq || (handle && handle.cancelled) || shuttingDown || displayOff;
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
+}
+
+function paintBlackForFade(count, size, frameIdx) {
+  fadeActive = true;
+  fadeBrightness = 0;
+  fadeTiles = new Array(count).fill(blackImageUrl(size));
+  paintAll(frameIdx);
+}
+
+async function fadeOutToBlack(seq, handle, startBrightness) {
+  if (!frameSet || !hasPlayableInstances() || displayOff) return true;
+  const size = frameSet.panel.tileSize;
+  const count = frameSet.panel.tiles.length;
+  const startLevel = Math.max(0, Math.min(1, Number(startBrightness) || 0));
+  if (startLevel <= 0.001) {
+    paintBlackForFade(count, size, currentFrameIndex);
+    return true;
+  }
+  let raw = null;
+  try {
+    raw = decodeFrameTilesForFade(frameSet, currentFrameIndex);
+  } catch (err) {
+    log('Fade out skipped:', err && err.message ? err.message : err);
+  }
+  if (!raw) {
+    paintBlackForFade(count, size, currentFrameIndex);
+    return true;
+  }
+  const duration = Math.max(1, Math.round(state.saver.fadeMs / 2));
+  const steps = fadeStepCount(duration);
+  const startedAt = Date.now();
+  fadeActive = true;
+  for (let step = 1; step <= steps; step++) {
+    const wait = startedAt + (duration * step) / steps - Date.now();
+    if (wait > 0) await sleepMs(wait);
+    if (fadeCancelled(seq, handle)) return false;
+    const t = step / steps;
+    fadeBrightness = startLevel * (1 - fadeCurve(t));
+    try {
+      fadeTiles = buildFadeTileUrls(raw, size, fadeBrightness);
+    } catch (err) {
+      log('Fade out skipped:', err && err.message ? err.message : err);
+      paintBlackForFade(count, size, currentFrameIndex);
+      return true;
+    }
+    paintAll(currentFrameIndex);
+  }
+  return true;
+}
+
+async function fadeInFromBlack(seq, handle, set) {
+  if (!set || !Array.isArray(set.frames) || !set.frames.length || displayOff) {
+    return { ok: true, painted: false };
+  }
+  const size = set.panel.tileSize;
+  const count = set.panel.tiles.length;
+  let raw = null;
+  try {
+    raw = decodeFrameTilesForFade(set, 0);
+  } catch (err) {
+    log('Fade in skipped:', err && err.message ? err.message : err);
+  }
+  if (!raw) {
+    clearFadeState();
+    paintAll(0);
+    return { ok: true, painted: true };
+  }
+  const duration = Math.max(1, Math.round(state.saver.fadeMs / 2));
+  const steps = fadeStepCount(duration);
+  const startedAt = Date.now();
+  fadeActive = true;
+  fadeBrightness = 0;
+  fadeTiles = new Array(count).fill(blackImageUrl(size));
+  for (let step = 1; step < steps; step++) {
+    const wait = startedAt + (duration * step) / steps - Date.now();
+    if (wait > 0) await sleepMs(wait);
+    if (fadeCancelled(seq, handle)) return { ok: false, painted: false };
+    fadeBrightness = fadeCurve(step / steps);
+    try {
+      fadeTiles = buildFadeTileUrls(raw, size, fadeBrightness);
+    } catch (err) {
+      log('Fade in skipped:', err && err.message ? err.message : err);
+      clearFadeState();
+      paintAll(0);
+      return { ok: true, painted: true };
+    }
+    paintAll(0);
+  }
+  const wait = startedAt + duration - Date.now();
+  if (wait > 0) await sleepMs(wait);
+  if (fadeCancelled(seq, handle)) return { ok: false, painted: false };
+  // Finish on the original, full-brightness tiles of the new picture.
+  clearFadeState();
+  paintAll(0);
+  return { ok: true, painted: true };
 }
 
 function resolveMainSource() {
@@ -968,6 +1165,7 @@ function beginRestore() {
 
 function endSaverDisplay() {
   const wasActive = screensaverActive;
+  const wasDark = displayOff;
   screensaverActive = false;
   resetScreenOffState();
   resetSaverPressState();
@@ -976,6 +1174,14 @@ function endSaverDisplay() {
     registeredDevices.clear();
   }
   clearTakeoverState();
+  // The deck is already black when a dark screensaver stops. Keep that visual
+  // starting point so the next rebuild fades the new picture in from black,
+  // instead of painting the old saver frame at full brightness first.
+  if (wasDark && frameSet) {
+    fadeActive = true;
+    fadeBrightness = 0;
+    fadeTiles = new Array(frameSet.panel.tiles.length).fill(blackImageUrl(frameSet.panel.tileSize));
+  }
 }
 
 function firstAvailableSaverIndex(start) {
@@ -1323,6 +1529,10 @@ async function rebuild(reason) {
   const handle = { cancelled: false };
   buildHandle = handle;
 
+  // Keep the brightness of a fade that a newer rebuild interrupts, so the
+  // next fade-out starts where the screen is now instead of flashing bright.
+  const fadeStartBrightness = displayOff ? 0 : (fadeActive ? fadeBrightness : 1);
+  clearFadeState();
   stopTimer();
   stopSaverTimer();
   if (geometryTimer) { clearTimeout(geometryTimer); geometryTimer = null; }
@@ -1351,6 +1561,18 @@ async function rebuild(reason) {
     }
     if (!source) source = resolveMainSource();
     const cfg = computeDeckConfig();
+    const previousIdentity = frameSet ? mediaIdentity(activeMeta) : '';
+    const nextIdentity = mediaIdentity(source.meta);
+    const fadeWanted = state.saver.fadeMs > 0 && !displayOff && !!frameSet &&
+      !!previousIdentity && previousIdentity !== nextIdentity &&
+      hasPlayableInstances() && panelMatchesConfig(frameSet.panel, cfg);
+    let fadePainted = false;
+    if (fadeWanted) {
+      const fadedOut = await fadeOutToBlack(seq, handle, fadeStartBrightness);
+      if (!fadedOut || seq !== buildSeq || handle.cancelled) {
+        return { ok: false, cancelled: true, message: 'Cancelled' };
+      }
+    }
     const result = await buildMediaFrames(
       source.buffer,
       state.options,
@@ -1376,9 +1598,24 @@ async function rebuild(reason) {
     frameSet = result;
     activeMeta = source.meta;
     currentFrameIndex = 0;
-    phase = 'ready';
     buildProgress = 1;
     lastError = '';
+    const cfgNow = computeDeckConfig();
+    const geometryMismatch = !panelMatchesConfig(result.panel, cfgNow);
+    if (fadeWanted) {
+      if (geometryMismatch) {
+        clearFadeState();
+        paintAll(0);
+      } else {
+        const fadedIn = await fadeInFromBlack(seq, handle, result);
+        if (!fadedIn.ok) return { ok: false, cancelled: true, message: 'Cancelled' };
+        fadePainted = fadedIn.painted;
+        if (seq !== buildSeq || handle.cancelled) {
+          return { ok: false, cancelled: true, message: 'Cancelled' };
+        }
+      }
+    }
+    phase = 'ready';
     statusNote = showingSaver ? '' : (source.note || fallbackNote || '');
     if (showingSaver) {
       saverDueAt = Date.now() + saverIntervalMs();
@@ -1389,9 +1626,8 @@ async function rebuild(reason) {
     if (frameSet.options.speed !== state.options.speed) retimeFrames(state.options.speed);
     if (buildHandle === handle) buildHandle = null;
 
-    const cfgNow = computeDeckConfig();
     let deferTimers = false;
-    if (!panelMatchesConfig(result.panel, cfgNow)) {
+    if (geometryMismatch) {
       geometryRebuildPending = true;
       for (const inst of instances.values()) sendSplash(inst);
     }
@@ -1400,8 +1636,8 @@ async function rebuild(reason) {
       deferTimers = true;
       scheduleGeometryRebuild(0);
     } else if (!runtimePaused) {
-      startPlayback(true);
-    } else {
+      startPlayback(!fadePainted);
+    } else if (!fadePainted) {
       paintAll(currentFrameIndex);
     }
     if (showingSaver) {
@@ -1473,7 +1709,8 @@ async function rebuild(reason) {
     if (frameSet) {
       phase = 'ready';
       statusNote = '';
-      if (!runtimePaused) startPlayback(false);
+      clearFadeState();
+      if (!runtimePaused) startPlayback(true);
       else paintAll(currentFrameIndex);
     } else {
       phase = 'error';
@@ -1534,7 +1771,7 @@ function applyStoredState(next, reason) {
 
 function onGlobalSettings(rawSettings) {
   const incoming = rawSettings && typeof rawSettings === 'object' ? rawSettings : null;
-  const hasValid = !!(incoming && [1, 2, 3, STATE_VERSION].includes(incoming.version));
+  const hasValid = !!(incoming && [1, 2, 3, 4, STATE_VERSION].includes(incoming.version));
   if (!globalSettingsLoaded) {
     globalSettingsLoaded = true;
     if (hasValid) {
@@ -1926,7 +2163,8 @@ function handleSetSaverOptions(msg, action) {
   const hasIdle = 'idleMinutes' in p;
   const hasAuto = 'autoStart' in p;
   const hasScreenOff = 'screenOffMinutes' in p;
-  if (!hasInterval && !hasIdle && !hasAuto && !hasScreenOff) {
+  const hasFade = 'fadeMs' in p;
+  if (!hasInterval && !hasIdle && !hasAuto && !hasScreenOff && !hasFade) {
     replyStatus(action);
     return;
   }
@@ -1934,6 +2172,7 @@ function handleSetSaverOptions(msg, action) {
   let idleMinutes = state.saver.idleMinutes;
   let autoStart = state.saver.autoStart;
   let screenOffMinutes = state.saver.screenOffMinutes;
+  let fadeMs = state.saver.fadeMs;
   if (hasInterval) {
     const sec = Number(p.intervalSec);
     if (!SAVER_INTERVALS_SEC.includes(sec)) {
@@ -1965,10 +2204,19 @@ function handleSetSaverOptions(msg, action) {
     }
     screenOffMinutes = minutes;
   }
+  if (hasFade) {
+    const chosenFade = Number(p.fadeMs);
+    if (!Number.isInteger(chosenFade) || !FADE_MS_CHOICES.includes(chosenFade)) {
+      replyError(action, 'Choose a fade time from Off, 0.25 seconds, 0.5 seconds, 1 second, or 2 seconds.');
+      return;
+    }
+    fadeMs = chosenFade;
+  }
   const intervalChanged = intervalSec !== state.saver.intervalSec;
   const idleChanged = idleMinutes !== state.saver.idleMinutes || autoStart !== state.saver.autoStart;
   const screenOffChanged = screenOffMinutes !== state.saver.screenOffMinutes;
-  if (!intervalChanged && !idleChanged && !screenOffChanged) {
+  const fadeChanged = fadeMs !== state.saver.fadeMs;
+  if (!intervalChanged && !idleChanged && !screenOffChanged && !fadeChanged) {
     replyStatus(action);
     return;
   }
@@ -1976,6 +2224,7 @@ function handleSetSaverOptions(msg, action) {
   state.saver.idleMinutes = idleMinutes;
   state.saver.autoStart = autoStart;
   state.saver.screenOffMinutes = screenOffMinutes;
+  state.saver.fadeMs = fadeMs;
   persistState();
   if (intervalChanged && screensaverActive && phase === 'ready') {
     if (displayOff) saverRemainingMs = saverIntervalMs();
@@ -2431,6 +2680,7 @@ function shutdown() {
   stopSaverTimer();
   stopIdleTimer();
   stopScreenOffTimer();
+  clearFadeState();
   resetSaverPressState();
   // Restore the user's profile if a takeover is still active or its restore
   // was not confirmed yet. Flush the socket before exit so the frame is sent.
