@@ -7,6 +7,8 @@ const CHUNK_SIZE = 48 * 1024;
 const DEFAULT_MAX_ITEMS = 200;
 const INTERVAL_SECS = [30, 60, 120, 300];
 const FADE_VALUES = [0, 250, 500, 1000, 2000];
+const MAX_BACKUP = 256 * 1024 * 1024;
+const BACKUP_EXT = '.gifdeck-backup';
 
 let ws = null;
 let uuid = '';
@@ -16,6 +18,7 @@ let wsClosed = false;
 let latestStatus = null;
 let pendingWait = null;
 let localUpload = null; // { phase, sent, total, target, fileIndex, fileCount }
+let localBackup = null; // { kind, percent, label }
 let demoBusy = false;
 let pollTimer = null;
 let deckSignature = '';
@@ -42,7 +45,8 @@ function initElements() {
     'saverStatePill', 'saverStatusMain', 'saverStatusSub', 'saverInterval', 'saverToggleBtn',
     'saverCount', 'saverEmpty', 'saverList', 'saverAddBtn', 'saverAddBtnText', 'saverFileInput',
     'saverProgress', 'saverProgressBar', 'saverProgressText', 'saverAutoStart', 'saverIdle',
-    'saverScreenOff', 'saverFade', 'saverWakeFade',
+    'saverScreenOff', 'saverFade', 'saverWakeFade', 'saverShuffle', 'saverFolderBtn',
+    'saverFolderInput', 'saverDropZone', 'saverBackupBtn', 'saverRestoreBtn', 'saverBackupInput',
   ].forEach((id) => { els[id] = $(id); });
 }
 
@@ -118,17 +122,21 @@ function settlePending(error) {
 function dispatchPluginPayload(p) {
   if (!p || typeof p !== 'object') return;
   const w = pendingWait;
-  const sameUpload = !!w && (!p.uploadId || p.uploadId === w.id);
-  // An error reply or an aborted upload must settle the waiting step at once,
+  const idField = (w && w.idField) || 'uploadId';
+  const sameTransfer = !!w && (!p[idField] || p[idField] === w.id);
+  const failedUpload = p.type === 'uploadDone' && p.ok === false;
+  const failedBackup = p.type === 'backupImportDone' && p.ok === false;
+  // An error reply or an aborted transfer must settle the waiting step at once,
   // even when it arrives while waiting for a different reply type.
-  if (w && sameUpload && (p.type === 'error' || (p.type === 'uploadDone' && p.ok === false))) {
+  if (w && sameTransfer && (p.type === 'error' || failedUpload || failedBackup)) {
     pendingWait = null;
     if (w.timer) clearTimeout(w.timer);
-    w.reject(new Error(p.message || (p.type === 'error' ? 'The request failed.' : 'The upload failed.')));
+    const fallback = failedUpload ? 'The upload failed.' : failedBackup ? 'The backup could not be restored.' : 'The request failed.';
+    w.reject(new Error(p.message || fallback));
     refreshUI();
     return;
   }
-  if (w && sameUpload && p.type === w.expect) {
+  if (w && sameTransfer && p.type === w.expect) {
     pendingWait = null;
     if (w.timer) clearTimeout(w.timer);
     w.resolve(p);
@@ -137,6 +145,12 @@ function dispatchPluginPayload(p) {
   }
   if (p.type === 'status') { applyStatus(p); return; }
   if (p.type === 'uploadReady' || p.type === 'uploadAck') { refreshUI(); return; }
+  if (p.type === 'backupReady' || p.type === 'backupChunk' || p.type === 'backupImportReady' || p.type === 'backupImportAck') { refreshUI(); return; }
+  if (p.type === 'backupImportDone') {
+    if (!p.ok) setLocalMessage(p.message || 'The backup could not be restored.', 'error', false);
+    refreshUI();
+    return;
+  }
   if (p.type === 'uploadDone') {
     if (!p.ok) setLocalMessage(p.message || 'The upload failed.', 'error', false);
     refreshUI();
@@ -214,6 +228,7 @@ window.connectElgatoStreamDeckSocket = function (inPort, inUUID, inRegisterEvent
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     settlePending(new Error('Connection to Stream Controller closed.'));
     localUpload = null;
+    localBackup = null;
     demoBusy = false;
     if (!message.text) setLocalMessage('Connection closed. Reopen this settings panel.', 'error', false);
     refreshUI();
@@ -295,7 +310,11 @@ function computeProgress(s) {
   const result = { show: false, percent: 0, label: '', indeterminate: false };
   const ss = (s && s.screensaver) || {};
   const saverActive = !!ss.active;
-  if (localUpload) {
+  if (localBackup) {
+    result.show = true;
+    result.percent = Math.max(0, Math.min(100, Number(localBackup.percent) || 0));
+    result.label = localBackup.label || (localBackup.kind === 'export' ? 'Saving backup…' : 'Restoring backup…');
+  } else if (localUpload) {
     result.show = true;
     const multi = localUpload.fileCount > 1;
     const prefix = multi ? 'File ' + (localUpload.fileIndex + 1) + ' of ' + localUpload.fileCount + ' · ' : '';
@@ -340,11 +359,15 @@ function computeProgress(s) {
 function renderPlaylist(items, ss, saverActive, editLocked) {
   const activeIndex = saverActive ? Number(ss.index) : -1;
   const loading = !!(latestStatus && latestStatus.phase === 'loading' && saverActive);
+  const globalInterval = INTERVAL_SECS.includes(Number(ss.intervalSec)) ? Number(ss.intervalSec) : 60;
+  const globalFit = latestStatus && latestStatus.options && latestStatus.options.fit === 'fit' ? 'fit' : 'fill';
   const signature = JSON.stringify({
-    ids: items.map((it) => [it.id, it.name, it.kind, it.format, it.width, it.height, it.frames, it.durationMs]),
+    ids: items.map((it) => [it.id, it.name, it.kind, it.format, it.width, it.height, it.frames, it.durationMs, it.intervalSec || 0, it.fit || '']),
     activeIndex,
     loading,
     locked: editLocked,
+    globalInterval,
+    globalFit,
   });
   if (signature === playlistSignature) return;
   playlistSignature = signature;
@@ -380,6 +403,11 @@ function renderPlaylist(items, ss, saverActive, editLocked) {
     let detail = w + ' × ' + h;
     if (isGif) detail += frames > 1 ? ' · ' + frames + ' frames · ' + formatDuration(item.durationMs) + ' loop' : ' · 1 frame';
     else detail += ' · still image';
+    const overrideBits = [];
+    if (INTERVAL_SECS.includes(Number(item.intervalSec))) overrideBits.push(intervalLabel(Number(item.intervalSec)));
+    if (item.fit === 'fit') overrideBits.push('Fit (bars)');
+    else if (item.fit === 'fill') overrideBits.push('Fill');
+    if (overrideBits.length) detail += ' · ' + overrideBits.join(', ');
     meta.appendChild(document.createTextNode(detail));
     if (activeIndex === i) {
       const now = document.createElement('span');
@@ -412,6 +440,51 @@ function renderPlaylist(items, ss, saverActive, editLocked) {
       sendSaverCommand({ type: 'removeSaverItem', id: item.id });
     }));
     li.appendChild(actions);
+
+    const options = document.createElement('div');
+    options.className = 'pl-options';
+    const makeSelect = (kind, values, current, aria) => {
+      const wrap = document.createElement('div');
+      wrap.className = 'pl-opt';
+      const label = document.createElement('label');
+      label.className = 'sr-only';
+      const id = 'pl-' + kind + '-' + item.id;
+      label.textContent = aria;
+      label.setAttribute('for', id);
+      const select = document.createElement('select');
+      select.id = id;
+      select.disabled = editLocked;
+      select.title = aria;
+      select.setAttribute('aria-label', aria);
+      for (const entry of values) {
+        const opt = document.createElement('option');
+        opt.value = entry[0];
+        opt.textContent = entry[1];
+        select.appendChild(opt);
+      }
+      select.value = current;
+      select.addEventListener('change', () => {
+        sendSaverCommand({ type: 'setSaverItemOptions', id: item.id, [kind]: select.value === '' ? null : (kind === 'intervalSec' ? Number(select.value) : select.value) });
+      });
+      wrap.appendChild(label);
+      wrap.appendChild(select);
+      return wrap;
+    };
+    const timeValue = INTERVAL_SECS.includes(Number(item.intervalSec)) ? String(item.intervalSec) : '';
+    options.appendChild(makeSelect('intervalSec', [
+      ['', 'Time: Default (' + intervalLabel(globalInterval) + ')'],
+      ['30', 'Time: 30 seconds'],
+      ['60', 'Time: 1 minute'],
+      ['120', 'Time: 2 minutes'],
+      ['300', 'Time: 5 minutes'],
+    ], timeValue, 'Slide time for ' + (item.name || 'item')));
+    const fitValue = item.fit === 'fill' || item.fit === 'fit' ? item.fit : '';
+    options.appendChild(makeSelect('fit', [
+      ['', 'Fit: Default (' + (globalFit === 'fit' ? 'Fit' : 'Fill') + ')'],
+      ['fill', 'Fit: Fill (crop)'],
+      ['fit', 'Fit: Fit (bars)'],
+    ], fitValue, 'Picture fit for ' + (item.name || 'item')));
+    li.appendChild(options);
     list.appendChild(li);
   });
 }
@@ -448,6 +521,11 @@ function applyStatus(status) {
       hint.innerHTML = '<b>' + missing + ' ' + (missing === 1 ? 'key is' : 'keys are') + ' still empty.</b> ' +
         'Drag <b>Full Deck GIF</b> onto every key to complete the picture.';
     }
+  }
+  if (status.sceneRecovery === 'failed') {
+    hint.classList.remove('hidden', 'ok');
+    hint.classList.add('warn');
+    hint.innerHTML = '<b>Scene recovery:</b> GIF Deck could not restore your previous scene automatically. Choose your scene in Stream Controller, then restart the app. ' + hint.innerHTML;
   }
 
   const saverActive = !!ss.active;
@@ -500,7 +578,8 @@ function applyStatus(status) {
   const rawWakeFade = Number(ss.wakeFadeMs);
   const wakeFadeMs = FADE_VALUES.includes(rawWakeFade) ? rawWakeFade : 0;
   if (document.activeElement !== els.saverWakeFade) els.saverWakeFade.value = String(wakeFadeMs);
-  if (!demoBusy && !localUpload) {
+  els.saverShuffle.checked = ss.shuffle === true;
+  if (!demoBusy && !localUpload && !localBackup) {
     els.pauseBtn.textContent = status.paused ? 'Resume' : 'Pause';
     els.pauseBtn.setAttribute('aria-pressed', status.paused ? 'true' : 'false');
   }
@@ -517,8 +596,9 @@ function refreshUI() {
   const items = Array.isArray(ss.items) ? ss.items : [];
   const saverActive = !!ss.active;
   const maxItems = Number(ss.maxItems) || DEFAULT_MAX_ITEMS;
+  const backupLocked = !!localBackup || !!(s && s.backupBusy);
   const serverBusy = !s || !!(s.phase === 'loading' || s.uploadBusy || s.upload);
-  const locked = !connected || serverBusy || demoBusy || !!localUpload;
+  const locked = !connected || serverBusy || demoBusy || !!localUpload || backupLocked;
   const editLocked = locked;
 
   // Single GIF tab
@@ -546,7 +626,11 @@ function refreshUI() {
   els.saverScreenOff.disabled = editLocked;
   els.saverFade.disabled = editLocked;
   els.saverWakeFade.disabled = editLocked || Number(ss.screenOffMinutes) === 0;
-  const switching = !!localUpload || demoBusy;
+  els.saverShuffle.disabled = editLocked;
+  els.saverFolderBtn.disabled = editLocked || items.length >= maxItems;
+  els.saverBackupBtn.disabled = editLocked || items.length === 0;
+  els.saverRestoreBtn.disabled = editLocked;
+  const switching = !!localUpload || demoBusy || backupLocked;
   els.saverToggleBtn.disabled = saverActive
     ? (!connected || switching)
     : (!connected || editLocked || items.length === 0);
@@ -616,7 +700,7 @@ function refreshUI() {
         : ' · auto-starts after ' + shownMinutes + ' min idle';
     }
     subText = 'Ready to loop ' + items.length + ' ' + (items.length === 1 ? 'item' : 'items') +
-      ' every ' + intervalText + '. Press Start or any GIF key.' + idleText;
+      (ss.shuffle ? ' in random order' : '') + ' every ' + intervalText + '. Press Start or any GIF key.' + idleText;
   }
   els.saverStatusMain.textContent = mainText;
   els.saverStatusSub.textContent = subText;
@@ -661,9 +745,11 @@ function bytesToBase64(bytes) {
   return btoa(out);
 }
 
-function requestWait(payload, expect, uploadId, timeoutMs) {
+function requestWait(payload, expect, uploadId, timeoutMs, idField) {
   return new Promise((resolve, reject) => {
     if (pendingWait) { reject(new Error('Another upload step is still running.')); return; }
+    const field = idField || 'uploadId';
+    if (field !== 'transferId') payload[field] = uploadId;
     try {
       sendToPlugin(payload);
     } catch (err) {
@@ -673,12 +759,13 @@ function requestWait(payload, expect, uploadId, timeoutMs) {
     const w = {
       expect,
       id: uploadId,
+      idField: field,
       resolve,
       reject,
       timer: setTimeout(() => {
         if (pendingWait === w) {
           pendingWait = null;
-          reject(new Error('The upload timed out. Try again.'));
+          reject(new Error(field === 'transferId' ? 'The operation timed out. Try again.' : 'The upload timed out. Try again.'));
           refreshUI();
         }
       }, timeoutMs || 15000),
@@ -704,7 +791,7 @@ async function uploadOneFile(file, target, onPhase) {
 }
 
 async function uploadGif(file) {
-  if (localUpload || demoBusy) return;
+  if (localUpload || localBackup || demoBusy) return;
   clearMessage();
   localUpload = { phase: 'uploading', sent: 0, total: file.size, target: 'main', fileIndex: 0, fileCount: 1 };
   refreshUI();
@@ -767,10 +854,22 @@ async function playlistFileProblem(file) {
   return '';
 }
 
-async function handlePlaylistFiles(fileList) {
-  if (localUpload || demoBusy) return;
+function summarizeFileErrors(errors, extraSkipped) {
+  const parts = errors.slice(0, 3);
+  const more = errors.length - parts.length + (Number(extraSkipped) || 0);
+  let text = parts.join(' ');
+  if (more > 0) text += (text ? ' ' : '') + 'And ' + more + ' more ' + (more === 1 ? 'file was' : 'files were') + ' skipped.';
+  return text;
+}
+
+async function handlePlaylistFiles(fileList, info) {
+  if (localUpload || localBackup || demoBusy) return;
   const files = Array.from(fileList || []);
-  if (!files.length) return;
+  const extraSkipped = info && info.skippedCount ? Number(info.skippedCount) || 0 : 0;
+  if (!files.length) {
+    if (extraSkipped) setLocalMessage('No GIF, PNG, or JPEG files were found.', 'error', false);
+    return;
+  }
   clearMessage();
   const ss = latestStatus && latestStatus.screensaver ? latestStatus.screensaver : {};
   const maxItems = Number(ss.maxItems) || DEFAULT_MAX_ITEMS;
@@ -789,7 +888,8 @@ async function handlePlaylistFiles(fileList) {
     queue.push(file);
   }
   if (!queue.length) {
-    setLocalMessage(errors.join(' ') || 'No files were selected.', 'error', false);
+    const summary = summarizeFileErrors(errors, extraSkipped);
+    setLocalMessage(summary ? 'Nothing was added. ' + summary : 'No GIF, PNG, or JPEG files were found.', 'error', false);
     return;
   }
   let added = 0;
@@ -812,21 +912,256 @@ async function handlePlaylistFiles(fileList) {
       refreshUI();
     }
   }
-  if (added && !errors.length) {
+  const skippedSummary = summarizeFileErrors(errors, extraSkipped);
+  if (added && !skippedSummary) {
     setLocalMessage('Added ' + added + ' ' + (added === 1 ? 'file' : 'files') + ' to the screensaver playlist.', 'ok', true);
   } else if (added) {
-    setLocalMessage('Added ' + added + ' ' + (added === 1 ? 'file' : 'files') + '. Skipped: ' + errors.join(' '), 'warn', false);
+    setLocalMessage('Added ' + added + ' ' + (added === 1 ? 'file' : 'files') + '. Skipped: ' + skippedSummary, 'warn', false);
   } else {
-    setLocalMessage('Nothing was added. ' + errors.join(' '), 'error', false);
+    setLocalMessage('Nothing was added. ' + (skippedSummary || 'Try again.'), 'error', false);
   }
   try { sendToPlugin({ type: 'getStatus' }); } catch (_) { /* ignore */ }
+}
+
+// ---------------------------------------------------------------------------
+// Folder import, drag-and-drop and backup files
+// ---------------------------------------------------------------------------
+function isMediaFile(file) {
+  return /\.(gif|png|jpe?g)$/i.test(file.name || '') || ['image/gif', 'image/png', 'image/jpeg'].includes(file.type);
+}
+
+function isBackupFile(file) {
+  return /\.gifdeck-backup$/i.test(file.name || '');
+}
+
+function isHiddenDropPath(rel) {
+  return /(^|\/)(\.|__MACOSX\/)/.test(rel);
+}
+
+function sortMediaFiles(files) {
+  return files.sort((a, b) => {
+    const ap = String(a.dropPath || a.webkitRelativePath || a.name || '');
+    const bp = String(b.dropPath || b.webkitRelativePath || b.name || '');
+    return ap.localeCompare(bp, undefined, { numeric: true, sensitivity: 'base' });
+  });
+}
+
+async function handleFolderFiles(fileList) {
+  if (localUpload || localBackup || demoBusy) return;
+  clearMessage();
+  const files = Array.from(fileList || []);
+  const media = [];
+  let skipped = 0;
+  for (const file of files) {
+    const rel = String(file.webkitRelativePath || file.name || '');
+    if (isHiddenDropPath(rel)) { skipped++; continue; }
+    if (isMediaFile(file)) media.push(file);
+    else skipped++;
+  }
+  if (!media.length) {
+    setLocalMessage('No GIF, PNG, or JPEG files were found in that folder.', 'error', false);
+    return;
+  }
+  sortMediaFiles(media);
+  await handlePlaylistFiles(media, { skippedCount: skipped, folder: true });
+}
+
+function walkDroppedEntry(entry, out, prefix) {
+  return new Promise((resolve) => {
+    if (entry.isFile) {
+      entry.file((file) => {
+        try { Object.defineProperty(file, 'dropPath', { value: prefix + (entry.name || file.name || ''), configurable: true }); } catch (_) { /* ignore */ }
+        out.push(file);
+        resolve();
+      }, () => resolve());
+      return;
+    }
+    if (entry.isDirectory) {
+      const reader = entry.createReader();
+      const readBatch = () => {
+        reader.readEntries(async (batch) => {
+          if (!batch || !batch.length) { resolve(); return; }
+          for (const child of batch) await walkDroppedEntry(child, out, prefix + (entry.name || '') + '/');
+          readBatch();
+        }, () => resolve());
+      };
+      readBatch();
+      return;
+    }
+    resolve();
+  });
+}
+
+async function collectDroppedFiles(dataTransfer) {
+  const dtItems = dataTransfer && dataTransfer.items ? Array.from(dataTransfer.items) : [];
+  const entries = [];
+  for (const item of dtItems) {
+    if (item && typeof item.webkitGetAsEntry === 'function') {
+      try { const entry = item.webkitGetAsEntry(); if (entry) entries.push(entry); } catch (_) { /* ignore */ }
+    }
+  }
+  if (entries.length) {
+    const out = [];
+    for (const entry of entries) await walkDroppedEntry(entry, out, '');
+    return out;
+  }
+  return dataTransfer && dataTransfer.files ? Array.from(dataTransfer.files) : [];
+}
+
+async function handleDroppedFiles(dataTransfer) {
+  if (localUpload || localBackup || demoBusy) return;
+  clearMessage();
+  const all = await collectDroppedFiles(dataTransfer);
+  if (!all.length) {
+    setLocalMessage('No files were found in the drop.', 'error', false);
+    return;
+  }
+  const backup = all.find((file) => isBackupFile(file));
+  if (backup && all.length === 1) {
+    await restoreBackupFile(backup);
+    return;
+  }
+  const media = [];
+  let skipped = 0;
+  let folder = false;
+  for (const file of all) {
+    const rel = String(file.dropPath || file.webkitRelativePath || file.name || '');
+    if (rel.includes('/')) folder = true;
+    if (isHiddenDropPath(rel)) { skipped++; continue; }
+    if (isMediaFile(file)) media.push(file);
+    else skipped++;
+  }
+  if (!media.length) {
+    setLocalMessage('No GIF, PNG, or JPEG files were found. Drop a .gifdeck-backup file to restore a backup.', 'error', false);
+    return;
+  }
+  sortMediaFiles(media);
+  await handlePlaylistFiles(media, { skippedCount: skipped, folder });
+}
+
+function makeTransferId() {
+  return 't' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+}
+
+function base64ToBytes(b64) {
+  const bin = atob(String(b64 || ''));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function downloadBlob(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.style.display = 'none';
+  const body = document.body;
+  if (body && typeof body.appendChild === 'function') body.appendChild(a);
+  if (typeof a.click === 'function') a.click();
+  if (body && typeof body.removeChild === 'function') { try { body.removeChild(a); } catch (_) { /* ignore */ } }
+  setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_) { /* ignore */ } }, 10000);
+}
+
+async function startBackupExport() {
+  if (localUpload || localBackup || demoBusy) return;
+  const ss = latestStatus && latestStatus.screensaver ? latestStatus.screensaver : {};
+  if (!Array.isArray(ss.items) || !ss.items.length) {
+    setLocalMessage('Add at least one item to the playlist before you make a backup.', 'error', false);
+    return;
+  }
+  clearMessage();
+  const transferId = makeTransferId();
+  localBackup = { kind: 'export', percent: 0, label: 'Preparing backup…' };
+  refreshUI();
+  try {
+    const ready = await requestWait({ type: 'backupExportStart', transferId }, 'backupReady', transferId, 15000, 'transferId');
+    const total = Number(ready.size) || 0;
+    const chunks = [];
+    let sent = 0;
+    while (sent < total) {
+      const chunk = await requestWait({ type: 'backupExportPull', transferId }, 'backupChunk', transferId, 30000, 'transferId');
+      chunks.push(base64ToBytes(chunk.data));
+      sent = Number(chunk.sent) || sent;
+      const percent = total > 0 ? (sent / total) * 100 : 100;
+      localBackup = { kind: 'export', percent, label: 'Saving backup… ' + Math.round(percent) + '%' };
+      refreshUI();
+      if (chunk.done || sent >= total) break;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    if (sent !== total) throw new Error('The backup was not complete. Try again.');
+    const blob = new Blob(chunks, { type: 'application/octet-stream' });
+    const name = ready.name || 'GIF-Deck-Backup.gifdeck-backup';
+    downloadBlob(blob, name);
+    setLocalMessage('Backup saved: ' + name + ' (' + formatBytes(total) + ').', 'ok', true);
+  } catch (err) {
+    try { sendToPlugin({ type: 'backupCancel', transferId }); } catch (_) { /* ignore */ }
+    setLocalMessage((err && err.message) || 'The backup could not be saved.', 'error', false);
+  } finally {
+    localBackup = null;
+    refreshUI();
+    try { sendToPlugin({ type: 'getStatus' }); } catch (_) { /* ignore */ }
+  }
+}
+
+async function restoreBackupFile(file, skipConfirm) {
+  if (!file || localUpload || localBackup || demoBusy) return;
+  clearMessage();
+  if (!isBackupFile(file)) {
+    setLocalMessage('Choose a GIF Deck backup file (.gifdeck-backup).', 'error', false);
+    return;
+  }
+  if (!file.size) {
+    setLocalMessage('That backup file is empty.', 'error', false);
+    return;
+  }
+  if (file.size > MAX_BACKUP) {
+    setLocalMessage('That backup is ' + formatBytes(file.size) + '. The maximum is 256 MB.', 'error', false);
+    return;
+  }
+  if (!skipConfirm) {
+    const ok = typeof window.confirm === 'function'
+      ? window.confirm('Restore this backup? It replaces the screensaver playlist and saver settings. Your main GIF and playback settings stay the same.')
+      : true;
+    if (!ok) return;
+  }
+  const transferId = makeTransferId();
+  localBackup = { kind: 'import', percent: 0, label: 'Uploading backup… 0%' };
+  refreshUI();
+  try {
+    await requestWait({ type: 'backupImportStart', transferId, name: file.name, size: file.size }, 'backupImportReady', transferId, 15000, 'transferId');
+    let offset = 0;
+    while (offset < file.size) {
+      const end = Math.min(offset + CHUNK_SIZE, file.size);
+      const bytes = new Uint8Array(await file.slice(offset, end).arrayBuffer());
+      await requestWait({ type: 'backupImportChunk', transferId, data: bytesToBase64(bytes) }, 'backupImportAck', transferId, 30000, 'transferId');
+      offset = end;
+      const percent = (offset / file.size) * 100;
+      localBackup = { kind: 'import', percent, label: 'Restoring backup… ' + Math.round(percent) + '%' };
+      refreshUI();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    localBackup = { kind: 'import', percent: 100, label: 'Restoring backup…' };
+    refreshUI();
+    const done = await requestWait({ type: 'backupImportEnd', transferId }, 'backupImportDone', transferId, 180000, 'transferId');
+    if (!done.ok) throw new Error(done.message || 'The backup could not be restored.');
+    const count = Number(done.itemCount) || 0;
+    setLocalMessage('Backup restored: ' + count + ' playlist ' + (count === 1 ? 'item' : 'items') + ' and screensaver settings.', 'ok', true);
+  } catch (err) {
+    try { sendToPlugin({ type: 'backupCancel', transferId }); } catch (_) { /* ignore */ }
+    setLocalMessage((err && err.message) || 'The backup could not be restored.', 'error', false);
+  } finally {
+    localBackup = null;
+    refreshUI();
+    try { sendToPlugin({ type: 'getStatus' }); } catch (_) { /* ignore */ }
+  }
 }
 
 // ---------------------------------------------------------------------------
 // Controls
 // ---------------------------------------------------------------------------
 function handleOptionChange() {
-  if (localUpload || demoBusy) return;
+  if (localUpload || localBackup || demoBusy) return;
   clearMessage();
   try {
     sendToPlugin({
@@ -843,7 +1178,7 @@ function handleOptionChange() {
 }
 
 function handlePauseClick() {
-  if (localUpload || demoBusy) return;
+  if (localUpload || localBackup || demoBusy) return;
   clearMessage();
   try { sendToPlugin({ type: 'togglePause' }); } catch (err) {
     setLocalMessage((err && err.message) || 'Could not change playback.', 'error', false);
@@ -851,7 +1186,7 @@ function handlePauseClick() {
 }
 
 function handleUseDemo() {
-  if (localUpload || demoBusy) return;
+  if (localUpload || localBackup || demoBusy) return;
   clearMessage();
   demoBusy = true;
   refreshUI();
@@ -863,6 +1198,7 @@ function handleUseDemo() {
 }
 
 function sendSaverCommand(payload) {
+  if (localBackup) return;
   clearMessage();
   try {
     sendToPlugin(payload);
@@ -903,6 +1239,48 @@ function bindControls() {
     const files = Array.from(els.saverFileInput.files || []);
     els.saverFileInput.value = '';
     void handlePlaylistFiles(files);
+  });
+  els.saverFolderBtn.addEventListener('click', () => els.saverFolderInput.click());
+  els.saverFolderInput.addEventListener('change', () => {
+    const files = Array.from(els.saverFolderInput.files || []);
+    els.saverFolderInput.value = '';
+    void handleFolderFiles(files);
+  });
+  els.saverShuffle.addEventListener('change', () => {
+    sendSaverCommand({ type: 'setSaverOptions', shuffle: !!els.saverShuffle.checked });
+  });
+  els.saverBackupBtn.addEventListener('click', () => { void startBackupExport(); });
+  els.saverRestoreBtn.addEventListener('click', () => els.saverBackupInput.click());
+  els.saverBackupInput.addEventListener('change', () => {
+    const file = els.saverBackupInput.files && els.saverBackupInput.files[0];
+    els.saverBackupInput.value = '';
+    void restoreBackupFile(file);
+  });
+  const saverPanel = els.panelSaver;
+  const hasDraggedFiles = (e) => {
+    const dt = e && e.dataTransfer;
+    if (!dt) return false;
+    if (dt.types) {
+      try { if (Array.from(dt.types).includes('Files')) return true; } catch (_) { /* ignore */ }
+    }
+    return !!(dt.files && dt.files.length);
+  };
+  ['dragenter', 'dragover'].forEach((name) => saverPanel.addEventListener(name, (e) => {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    saverPanel.classList.add('drag-over');
+  }));
+  saverPanel.addEventListener('dragleave', (e) => {
+    if (!e.relatedTarget || typeof saverPanel.contains !== 'function' || !saverPanel.contains(e.relatedTarget)) {
+      saverPanel.classList.remove('drag-over');
+    }
+  });
+  saverPanel.addEventListener('drop', (e) => {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    saverPanel.classList.remove('drag-over');
+    void handleDroppedFiles(e.dataTransfer);
   });
   els.saverInterval.addEventListener('change', () => {
     sendSaverCommand({ type: 'setSaverOptions', intervalSec: Number(els.saverInterval.value) });

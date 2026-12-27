@@ -739,7 +739,7 @@ async function testPiClientErrors() {
     const classes = new Set();
     return {
       style: {}, disabled: false, checked: false, value: '', textContent: '', innerHTML: '',
-      title: '', tabIndex: 0, files: null, className: '',
+      title: '', tabIndex: 0, files: null, className: '', children: [], parentNode: null,
       classList: {
         add(...names) { names.forEach((n) => classes.add(n)); },
         remove(...names) { names.forEach((n) => classes.delete(n)); },
@@ -753,7 +753,15 @@ async function testPiClientErrors() {
       setAttribute(name, value) { this['attr_' + name] = String(value); },
       getAttribute(name) { return this['attr_' + name]; },
       addEventListener(type, fn) { (this._listeners || (this._listeners = {}))[type] = fn; },
-      appendChild() {},
+      appendChild(child) { this.children.push(child); child.parentNode = this; },
+      removeChild(child) { this.children = this.children.filter((c) => c !== child); child.parentNode = null; },
+      contains(other) {
+        let node = other;
+        while (node) { if (node === this) return true; node = node.parentNode; }
+        return false;
+      },
+      click() { this._clicked = true; document.__lastClicked = this; },
+      remove() { if (this.parentNode) this.parentNode.removeChild(this); },
       querySelectorAll() { return []; },
     };
   }
@@ -766,6 +774,7 @@ async function testPiClientErrors() {
     },
     createElement() { return makeElement(); },
     createTextNode(text) { return { textContent: String(text) }; },
+    body: makeElement(),
   };
   const context = vm.createContext({
     document,
@@ -776,6 +785,12 @@ async function testPiClientErrors() {
     setInterval,
     clearInterval,
     btoa: (s) => Buffer.from(String(s), 'binary').toString('base64'),
+    atob: (s) => Buffer.from(String(s), 'base64').toString('binary'),
+    Blob: class { constructor(parts, opts) { this.parts = parts; this.type = opts && opts.type; } },
+    URL: {
+      createObjectURL: (blob) => { document.__lastBlob = blob; return 'blob:test'; },
+      revokeObjectURL: () => {},
+    },
   });
   vm.runInContext(source, context, { filename: 'pi.js' });
   const result = await vm.runInContext(`(async () => {
@@ -823,7 +838,7 @@ async function testPiClientErrors() {
     initElements(); bindControls();
     const oneItem = [{ id: 'a', name: 'One.png', kind: 'image', format: 'png', width: 96, height: 64, frames: 1, durationMs: 0 }];
     const base = {
-      phase: 'ready', version: '1.6.0', paused: false, canPause: true, error: '', note: '', uploadBusy: false,
+      phase: 'ready', version: '1.7.0', paused: false, canPause: true, error: '', note: '', uploadBusy: false, backupBusy: false,
       coverage: { cols: 5, rows: 3, total: 15, used: 15, keys: [], missing: [] },
       gif: { name: 'Demo animation', demo: true, kind: 'gif', width: 400, height: 224, frames: 48, durationMs: 3200, bytes: 0 },
       options: { speed: 1, fit: 'fill', gaps: true },
@@ -901,6 +916,100 @@ async function testPiClientErrors() {
     out.sleepSub = els.saverStatusSub.textContent;
     applyStatus({ ...base, coverage: { ...base.coverage, used: 1, missing: [4, 4] }, screensaver: { ...base.screensaver, active: true, index: 0, nextChangeMs: 12000, pressCount: 0, displayOff: true, screenOffInMs: 0, profileTakeover: 'unavailable' } });
     out.sleepSubFallback = els.saverStatusSub.textContent;
+
+    // 8. Shuffle switch and per-item time/fit controls.
+    applyStatus({ ...base, screensaver: { ...base.screensaver, shuffle: false } });
+    out.shuffleCheckedOff = els.saverShuffle.checked;
+    window.__sent = [];
+    els.saverShuffle.checked = true;
+    if (els.saverShuffle._listeners && els.saverShuffle._listeners.change) els.saverShuffle._listeners.change();
+    out.shuffleSent = window.__sent.length ? window.__sent[window.__sent.length - 1].payload : null;
+    const optItem = { id: 'a', name: 'One.png', kind: 'image', format: 'png', width: 96, height: 64, frames: 1, durationMs: 0, intervalSec: 30, fit: 'fit' };
+    applyStatus({ ...base, screensaver: { ...base.screensaver, shuffle: true, items: [optItem] } });
+    out.shuffleCheckedOn = els.saverShuffle.checked;
+    function allNodes(root) {
+      const outNodes = [];
+      function walk(node) {
+        if (!node) return;
+        outNodes.push(node);
+        const kids = node.children || [];
+        for (const kid of kids) walk(kid);
+      }
+      walk(root);
+      return outNodes;
+    }
+    function findSelect(id) {
+      const found = allNodes(els.saverList).filter((n) => n && n.id === id);
+      return found.length ? found[found.length - 1] : null;
+    }
+    const timeSel = findSelect('pl-intervalSec-a');
+    const fitSel = findSelect('pl-fit-a');
+    out.itemSelectsPresent = !!(timeSel && fitSel);
+    out.itemTimeValue = timeSel ? timeSel.value : '';
+    out.itemFitValue = fitSel ? fitSel.value : '';
+    window.__sent = [];
+    if (timeSel) { timeSel.value = '120'; timeSel._listeners.change(); }
+    out.itemTimeSent = window.__sent.length ? window.__sent[window.__sent.length - 1].payload : null;
+    window.__sent = [];
+    if (fitSel) { fitSel.value = ''; fitSel._listeners.change(); }
+    out.itemFitSent = window.__sent.length ? window.__sent[window.__sent.length - 1].payload : null;
+    out.mediaFileOk = isMediaFile({ name: 'A.GIF', type: '' }) && isMediaFile({ name: 'photo.jpeg', type: '' }) && !isMediaFile({ name: 'notes.txt', type: 'text/plain' });
+    out.hiddenDrop = isHiddenDropPath('folder/.DS_Store') && isHiddenDropPath('__MACOSX/a.png') && !isHiddenDropPath('folder/a.png');
+    out.backupExtOk = isBackupFile({ name: 'x.GIFDECK-BACKUP' }) && !isBackupFile({ name: 'x.zip' });
+    const mkDropFile = (name, bytes, type) => ({ name, size: bytes.length, type: type || '', arrayBuffer: async () => bytes.buffer });
+    const leafEntry = (name, bytes, type) => ({ isFile: true, isDirectory: false, name, file: (cb) => cb(mkDropFile(name, bytes, type)) });
+    const nestedDir = { isFile: false, isDirectory: true, name: 'Sub', createReader() { let calls = 0; return { readEntries(cb) { calls += 1; if (calls === 1) cb([leafEntry('c.png', new Uint8Array([5]))]); else cb([]); } }; } };
+    const rootDir = { isFile: false, isDirectory: true, name: 'Folder', createReader() { let calls = 0; return { readEntries(cb) { calls += 1; if (calls === 1) cb([leafEntry('B.PNG', new Uint8Array([1, 1])), leafEntry('a.jpg', new Uint8Array([2, 2, 2])), leafEntry('notes.txt', new Uint8Array([9, 9]), 'text/plain'), nestedDir]); else cb([]); } }; } };
+    const dropped = await collectDroppedFiles({ items: [
+      { webkitGetAsEntry: () => leafEntry('Clip.GIF', new Uint8Array([3, 3, 3, 3])) },
+      { webkitGetAsEntry: () => rootDir },
+    ] });
+    out.dropCollected = dropped.map((f) => (f.dropPath || f.name) + ':' + f.size).join('|');
+    out.dropFallback = (await collectDroppedFiles({ files: [mkDropFile('plain.png', new Uint8Array([4]))] })).map((f) => f.name).join(',');
+
+    // 9. UI backup export and restore flows (WebSocket replies simulated).
+    document.__lastClicked = null;
+    document.__lastBlob = null;
+    window.__confirmCalled = 0;
+    window.confirm = () => { window.__confirmCalled += 1; return true; };
+    window.__importFail = false;
+    const rawBytes = new Uint8Array([1, 2, 3, 4, 5, 6]);
+    const fakeFile = { name: 'Test.gifdeck-backup', size: 6, slice: (a, b) => ({ arrayBuffer: async () => rawBytes.buffer }) };
+    window.__sent = [];
+    ws = { readyState: 1, closed: false, send: function (text) {
+      const m = JSON.parse(text); window.__sent.push(m); const p = m.payload || {};
+      if (p.type === 'backupExportStart') setTimeout(() => dispatchPluginPayload({ type: 'backupReady', transferId: p.transferId, name: 'GIF-Deck-Backup-20260101-120000.gifdeck-backup', size: 5, itemCount: 1 }), 0);
+      if (p.type === 'backupExportPull') setTimeout(() => dispatchPluginPayload({ type: 'backupChunk', transferId: p.transferId, data: btoa('hello'), sent: 5, size: 5, done: true }), 0);
+      if (p.type === 'backupImportStart') setTimeout(() => dispatchPluginPayload({ type: 'backupImportReady', transferId: p.transferId, name: p.name, size: p.size }), 0);
+      if (p.type === 'backupImportChunk') { window.__importChunk = p; setTimeout(() => dispatchPluginPayload({ type: 'backupImportAck', transferId: p.transferId, received: p.size || 0 }), 0); }
+      if (p.type === 'backupImportEnd') setTimeout(() => dispatchPluginPayload(window.__importFail ? { type: 'backupImportDone', transferId: p.transferId, ok: false, message: 'Backup is damaged.' } : { type: 'backupImportDone', transferId: p.transferId, ok: true, itemCount: 2 }), 0);
+    } };
+    applyStatus({ ...base, screensaver: { ...base.screensaver, items: [oneItem] } });
+    await startBackupExport();
+    out.exportMsg = message.text;
+    out.exportKind = message.kind;
+    out.exportTypes = window.__sent.map((m) => m.payload && m.payload.type);
+    out.exportDownload = document.__lastClicked && document.__lastClicked.download;
+    out.exportBlobSize = document.__lastBlob && document.__lastBlob.parts
+      ? document.__lastBlob.parts.reduce((n, part) => n + part.length, 0) : -1;
+    out.exportBlobType = document.__lastBlob && document.__lastBlob.type;
+    out.localBackupAfterExport = localBackup;
+    window.__sent = [];
+    window.__importFail = false;
+    await restoreBackupFile(fakeFile);
+    out.importConfirm = window.__confirmCalled;
+    out.importTypes = window.__sent.map((m) => m.payload && m.payload.type);
+    out.importMsg = message.text;
+    out.importKind = message.kind;
+    out.importChunk = window.__importChunk && window.__importChunk.data;
+    out.localBackupAfterImport = localBackup;
+    window.__sent = [];
+    window.__importFail = true;
+    await restoreBackupFile(fakeFile, true);
+    out.failMsg = message.text;
+    out.failKind = message.kind;
+    out.failCancel = window.__sent.some((m) => m.payload && m.payload.type === 'backupCancel');
+    out.localBackupAfterFail = localBackup;
     return out;
   })()`, context);
   eq(result.err1, 'The playlist is full (200 items). Remove an item first.', 'PI shows the uploadStart error');
@@ -957,6 +1066,40 @@ async function testPiClientErrors() {
   eq(result.wakeFadeDisabledNever, true, 'PI disables wake fade when screen off is Never');
   check(/Screen is off/.test(result.sleepMain) && /Tap any deck key/.test(result.sleepSub), 'PI explains that the screen is off and how to wake it');
   check(/Tap the GIF Deck key/.test(result.sleepSubFallback), 'PI asks for a GIF Deck key when only that key is covered');
+  eq(result.shuffleCheckedOff, false, 'PI shows shuffle off by default');
+  eq(result.shuffleSent && result.shuffleSent.type, 'setSaverOptions', 'toggling shuffle sends setSaverOptions');
+  eq(result.shuffleSent && result.shuffleSent.shuffle, true, 'toggling shuffle sends shuffle true');
+  eq(result.shuffleCheckedOn, true, 'PI reflects shuffle on from status');
+  eq(result.itemSelectsPresent, true, 'PI renders per-item time and fit selects');
+  eq(result.itemTimeValue, '30', 'per-item time select shows the saved override');
+  eq(result.itemFitValue, 'fit', 'per-item fit select shows the saved override');
+  eq(result.itemTimeSent && result.itemTimeSent.type, 'setSaverItemOptions', 'changing item time sends setSaverItemOptions');
+  eq(result.itemTimeSent && result.itemTimeSent.id, 'a', 'item time change targets the item');
+  eq(result.itemTimeSent && result.itemTimeSent.intervalSec, 120, 'item time change sends the chosen time');
+  eq(result.itemFitSent && result.itemFitSent.type, 'setSaverItemOptions', 'changing item fit sends setSaverItemOptions');
+  eq(result.itemFitSent && result.itemFitSent.fit, null, 'choosing Default clears the per-item fit override');
+  eq(result.mediaFileOk, true, 'folder and drop media filtering accepts GIF/PNG/JPG');
+  eq(result.hiddenDrop, true, 'folder and drop filtering skips hidden and macOS resource files');
+  eq(result.backupExtOk, true, 'backup file detection uses the .gifdeck-backup extension');
+  eq(result.dropCollected, 'Clip.GIF:4|Folder/B.PNG:2|Folder/a.jpg:3|Folder/notes.txt:2|Folder/Sub/c.png:1', 'drag-and-drop walks nested folders and keeps relative paths');
+  eq(result.dropFallback, 'plain.png', 'drag-and-drop falls back to dataTransfer.files');
+  eq(result.exportMsg, 'Backup saved: GIF-Deck-Backup-20260101-120000.gifdeck-backup (5 B).', 'PI shows the backup saved message');
+  eq(result.exportKind, 'ok', 'backup saved message is a success');
+  eq(result.exportTypes.filter((t) => t !== 'getStatus').join(','), 'backupExportStart,backupExportPull', 'PI requests the backup and pulls its chunks');
+  eq(result.exportDownload, 'GIF-Deck-Backup-20260101-120000.gifdeck-backup', 'PI downloads the backup with its suggested name');
+  eq(result.exportBlobSize, 5, 'PI assembles the downloaded backup bytes');
+  eq(result.exportBlobType, 'application/octet-stream', 'PI downloads the backup as binary data');
+  eq(result.localBackupAfterExport, null, 'PI clears the backup lock after export');
+  eq(result.importConfirm, 1, 'restoring a backup asks for confirmation');
+  eq(result.importTypes.filter((t) => t !== 'getStatus').join(','), 'backupImportStart,backupImportChunk,backupImportEnd', 'PI uploads the backup and ends the restore');
+  eq(result.importChunk, 'AQIDBAUG', 'PI sends backup bytes as base64 chunks');
+  eq(result.importMsg, 'Backup restored: 2 playlist items and screensaver settings.', 'PI shows the restored message');
+  eq(result.importKind, 'ok', 'restored message is a success');
+  eq(result.localBackupAfterImport, null, 'PI clears the backup lock after import');
+  eq(result.failMsg, 'Backup is damaged.', 'PI shows the backend restore error');
+  eq(result.failKind, 'error', 'restore failure is shown as an error');
+  eq(result.failCancel, true, 'PI cancels the transfer after a restore error');
+  eq(result.localBackupAfterFail, null, 'PI clears the backup lock after a failed restore');
 }
 
 // ---------------------------------------------------------------------------
@@ -995,6 +1138,22 @@ function makeStillPng() {
       png.data[o] = (x * 2) & 255;
       png.data[o + 1] = 40 + ((y * 2) & 127);
       png.data[o + 2] = 220;
+      png.data[o + 3] = 255;
+    }
+  }
+  return PNG.sync.write(png);
+}
+
+function makeStillPngVariant() {
+  const { PNG } = require('pngjs');
+  const w = 96, h = 64;
+  const png = new PNG({ width: w, height: h });
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const o = (y * w + x) * 4;
+      png.data[o] = 230 - ((x * 2) & 31);
+      png.data[o + 1] = 190 - ((y * 2) & 63);
+      png.data[o + 2] = 40 + ((x + y) & 31);
       png.data[o + 3] = 255;
     }
   }
@@ -1046,7 +1205,7 @@ function debugSummary(host, child) {
   return lines.join('\n');
 }
 
-function spawnPlugin({ pluginDir, dataDir, tmpRoot, host, saverMs, idleMs, takeoverMs, screenOffMs }) {
+function spawnPlugin({ pluginDir, dataDir, tmpRoot, host, saverMs, idleMs, takeoverMs, screenOffMs, itemMs, recoveryMs, backupChunk }) {
   const args = [
     path.join(pluginDir, 'plugin', 'index.js'),
     '-port', String(host.port),
@@ -1054,7 +1213,7 @@ function spawnPlugin({ pluginDir, dataDir, tmpRoot, host, saverMs, idleMs, takeo
     '-registerEvent', 'registerPlugin',
     '-info', JSON.stringify({
       application: { platform: 'windows', version: '3.10.206.1103', language: 'en' },
-      plugin: { uuid: PLUGIN_UUID, version: '1.6.0' },
+      plugin: { uuid: PLUGIN_UUID, version: '1.7.0' },
       devices: [
         { id: 'CN001V3Device', name: 'CN001V3Device', size: { columns: 5, rows: 3 }, type: 2 },
       ],
@@ -1070,6 +1229,9 @@ function spawnPlugin({ pluginDir, dataDir, tmpRoot, host, saverMs, idleMs, takeo
       ...(idleMs ? { GIFDECK_TEST_IDLE_MS: String(idleMs) } : {}),
       ...(takeoverMs ? { GIFDECK_TEST_TAKEOVER_MS: String(takeoverMs) } : {}),
       ...(screenOffMs ? { GIFDECK_TEST_SCREEN_OFF_MS: String(screenOffMs) } : {}),
+      ...(itemMs ? { GIFDECK_TEST_SAVER_ITEM_MS: String(itemMs) } : {}),
+      ...(recoveryMs ? { GIFDECK_TEST_RECOVERY_MS: String(recoveryMs) } : {}),
+      ...(backupChunk ? { GIFDECK_TEST_BACKUP_CHUNK: String(backupChunk) } : {}),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
@@ -1106,6 +1268,12 @@ async function stopChild(child) {
   } catch (_) {
     try { child.kill('SIGKILL'); } catch (__) { /* ignore */ }
   }
+}
+
+async function killChildHard(child) {
+  if (!child || child.exitCode !== null) return;
+  try { child.kill('SIGKILL'); } catch (_) { try { child.kill(); } catch (__) { /* ignore */ } }
+  try { await waitExit(child, 3000); } catch (_) { try { child.kill(); } catch (__) { /* ignore */ } }
 }
 
 function isKeyContext(ctx) {
@@ -1161,6 +1329,37 @@ function appearRun(host, tag, infoContexts) {
   }
 }
 
+function sendSaverSceneKeys(host, tag) {
+  const prefix = tag || 'saverdeck';
+  for (let row = 0; row < 3; row++) {
+    for (let col = 0; col < 5; col++) {
+      host.send({
+        event: 'willAppear',
+        action: TILE_UUID,
+        context: `${prefix}-key-${col}-${row}`,
+        device: 'CN001V3Device',
+        payload: { controller: 'Keypad', coordinates: { column: col, row }, settings: {}, isInMultiAction: false },
+      });
+    }
+  }
+}
+
+function saverSceneContexts(tag) {
+  const prefix = tag || 'saverdeck';
+  const out = [];
+  for (let row = 0; row < 3; row++) {
+    for (let col = 0; col < 5; col++) out.push(`${prefix}-key-${col}-${row}`);
+  }
+  return out;
+}
+
+function primeSaverScene(host) {
+  host.savedState = { profile: host.userProfileTag, page: host.userPage };
+  host.activeProfileTag = 'saverdeck';
+  host.restoredState = null;
+  sendSaverSceneKeys(host, 'saverdeck');
+}
+
 function findFullFrameBatch(host, from, tag) {
   const seq = KEY_ORDER.map(([col, row]) => `${tag}-key-${col}-${row}`);
   const keyImages = host.log.slice(from).filter((m) => m.event === 'setImage' && isKeyContext(m.context));
@@ -1212,7 +1411,7 @@ async function main() {
     console.error('\nSelf-test hard timeout. Aborting.');
     try { if (child) child.kill(); } catch (_) { /* ignore */ }
     process.exit(1);
-  }, 240000);
+  }, 420000);
 
   try {
     await host.start();
@@ -1239,7 +1438,7 @@ async function main() {
         'ready demo status', 0, 30000
       );
       checkPiRouting(host, PI_ACTION_RUN1, appearFrom, 'initial panel');
-      eq(status.version, '1.6.0', 'status version');
+      eq(status.version, '1.7.0', 'status version');
       eq(status.gif.kind, 'gif', 'demo status kind');
       eq(status.gif.format, 'gif', 'demo status format');
       eq(status.main.name, 'Demo animation', 'main name');
@@ -1509,7 +1708,7 @@ async function main() {
       const stateFile = path.join(dataDir, 'state.json');
       check(fs.existsSync(stateFile), 'state.json exists');
       const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-      eq(state.version, 6, 'state version');
+      eq(state.version, 7, 'state version');
       eq(state.saver.running, false, 'state saver running');
       eq(state.saver.intervalSec, 60, 'state saver interval');
       eq(state.saver.autoStart, true, 'state saver auto-start');
@@ -1627,7 +1826,7 @@ async function main() {
       checkPiRouting(host, PI_ACTION_RUN1, stepFrom, 'playlist uploads');
 
       const state = JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8'));
-      eq(state.version, 6, 'state version 6');
+      eq(state.version, 7, 'state version 7');
       eq(state.saver.wakeFadeMs, 0, 'state wake fade defaults to off');
       eq(state.saver.running, false, 'state saver not running');
       eq(state.saver.items.length, 3, 'state playlist count');
@@ -2020,7 +2219,7 @@ async function main() {
 
     await step('Restart restores saved state and resumes the running screensaver', async () => {
       const preRestartState = JSON.parse(fs.readFileSync(path.join(dataDir, 'state.json'), 'utf8'));
-      eq(preRestartState.version, 6, 'state before restart is version 6');
+      eq(preRestartState.version, 7, 'state before restart is version 7');
       eq(preRestartState.saver.running, true, 'state before restart has saver running');
       host.closePi(PI_ACTION_RUN1);
       await sleep(40);
@@ -2304,7 +2503,7 @@ async function main() {
             (s) => s.phase === 'ready' && s.gif && s.gif.name === 'Legacy Clip.gif' && s.options.fit === 'fit' && s.options.gaps === false && s.options.speed === 1.5,
             'legacy GIF restored', appearFrom, 10000
           );
-          eq(status.version, '1.6.0', 'legacy status version');
+          eq(status.version, '1.7.0', 'legacy status version');
           eq(status.gif.demo, false, 'legacy GIF kept');
           eq(status.gif.frames, 12, 'legacy GIF frames');
           eq(status.gif.durationMs, 12 * Math.max(33, Math.round(100 / 1.5)), 'legacy speed applied');
@@ -2319,12 +2518,12 @@ async function main() {
           eq(status.screensaver.fadeChoices.join(','), '0,250,500,1000,2000', 'fade choices are reported');
           checkPiRouting(legacyHost, 'pi-legacy-1', appearFrom, 'legacy panel');
           check(
-            legacyHost.log.slice(from).some((m) => m.event === 'setGlobalSettings' && m.payload && m.payload.version === 6 &&
+            legacyHost.log.slice(from).some((m) => m.event === 'setGlobalSettings' && m.payload && m.payload.version === 7 &&
               m.payload.gifId === savedId && m.payload.saver && Array.isArray(m.payload.saver.items)),
-            'version 1 global settings upgraded to version 6'
+            'version 1 global settings upgraded to version 7'
           );
           const disk = JSON.parse(fs.readFileSync(path.join(legacyDir, 'state.json'), 'utf8'));
-          eq(disk.version, 6, 'legacy state.json upgraded to version 6');
+          eq(disk.version, 7, 'legacy state.json upgraded to version 7');
           eq(disk.gifId, savedId, 'legacy state gifId kept');
           eq(disk.options.speed, 1.5, 'legacy state speed kept');
           eq(disk.options.fit, 'fit', 'legacy state fit kept');
@@ -2381,7 +2580,7 @@ async function main() {
           eq(status.screensaver.fadeMs, 500, 'version 2 state gets a 0.5 second fade time');
           eq(status.screensaver.wakeFadeMs, 0, 'version 2 state gets wake fade off');
           const capDisk = JSON.parse(fs.readFileSync(path.join(legacyDir, 'state.json'), 'utf8'));
-          eq(capDisk.version, 6, 'version 2 state.json upgraded to version 6');
+          eq(capDisk.version, 7, 'version 2 state.json upgraded to version 7');
           eq(capDisk.saver.autoStart, true, 'version 2 disk state gets auto-start on');
           eq(capDisk.saver.idleMinutes, 2, 'version 2 disk state gets a 2 minute idle time');
           eq(capDisk.saver.screenOffMinutes, 15, 'version 2 disk state gets a 15 minute screen-off time');
@@ -2948,7 +3147,7 @@ async function main() {
         eq(status.screensaver.fadeChoices.join(','), '0,250,500,1000,2000', 'fade choices are reported');
         eq(status.screensaver.wakeFadeMs, 0, 'version 5 state gets wake fade off');
         const fadeDisk0 = JSON.parse(fs.readFileSync(path.join(fadeDir, 'state.json'), 'utf8'));
-        eq(fadeDisk0.version, 6, 'version 5 state.json upgraded to version 6');
+        eq(fadeDisk0.version, 7, 'version 5 state.json upgraded to version 7');
         eq(fadeDisk0.saver.wakeFadeMs, 0, 'version 5 disk state gets wake fade off');
 
         // Invalid fade times are rejected and leave the saved value alone.
@@ -3199,7 +3398,7 @@ async function main() {
         eq(status.screensaver.fadeMs, 500, 'version 4 state gets a 0.5 second fade time');
         eq(status.screensaver.wakeFadeMs, 0, 'version 4 state gets wake fade off');
         const offDisk = JSON.parse(fs.readFileSync(path.join(offDir, 'state.json'), 'utf8'));
-        eq(offDisk.version, 6, 'version 4 state.json upgraded to version 6');
+        eq(offDisk.version, 7, 'version 4 state.json upgraded to version 7');
         eq(offDisk.saver.fadeMs, 500, 'version 4 disk state gets a 0.5 second fade time');
         eq(offDisk.saver.wakeFadeMs, 0, 'version 4 disk state gets wake fade off');
         eq(status.screensaver.displayOff, false, 'screen is on before the screensaver starts');
@@ -3684,6 +3883,751 @@ async function main() {
       } finally {
         await stopChild(wakeGifChild);
         await wakeGifHost.stop();
+      }
+    });
+
+    await step('Shuffle order, per-item display time and per-item fit', async () => {
+      const shufDir = path.join(tmpRoot, 'shuffleData');
+      fs.mkdirSync(path.join(shufDir, 'media'), { recursive: true });
+      fs.mkdirSync(path.join(shufDir, 'gifs'), { recursive: true });
+      fs.writeFileSync(path.join(shufDir, 'media', `${gifItemId}.gif`), uploadGif);
+      fs.writeFileSync(path.join(shufDir, 'media', `${pngItemId}.png`), pngFixture);
+      fs.writeFileSync(path.join(shufDir, 'media', `${jpgItemId}.jpg`), jpgFixture);
+      const shufState = {
+        version: 7, gifId: '', gifName: 'Demo animation', gifSize: 0,
+        options: { fit: 'fill', gaps: true, speed: 1 },
+        saver: {
+          running: false, intervalSec: 60, autoStart: false, shuffle: true, idleMinutes: 2,
+          screenOffMinutes: 15, fadeMs: 0, wakeFadeMs: 0,
+          items: [
+            { id: gifItemId, name: 'Loop Animation.gif', kind: 'gif', format: 'gif', size: uploadGif.length, width: 200, height: 112, frames: 12, durationMs: 1200, intervalSec: 30, fit: 'fit' },
+            { id: pngItemId, name: 'Blue Pattern.png', kind: 'image', format: 'png', size: pngFixture.length, width: 96, height: 64, frames: 1, durationMs: 0 },
+            { id: jpgItemId, name: 'Warm Photo.jpg', kind: 'image', format: 'jpeg', size: jpgFixture.length, width: 80, height: 60, frames: 1, durationMs: 0, fit: 'fill' },
+          ],
+        },
+      };
+      fs.writeFileSync(path.join(shufDir, 'state.json'), JSON.stringify(shufState));
+      const shufHost = new MockHost();
+      await shufHost.start();
+      let shufChild = null;
+      try {
+        const startFrom = shufHost.log.length;
+        shufChild = spawnPlugin({ pluginDir, dataDir: shufDir, tmpRoot, host: shufHost, saverMs: 500, itemMs: 1500, idleMs: 3600000 });
+        await shufHost.waitFor((m) => m.event === 'registerPlugin' && m.uuid === PLUGIN_UUID, 'shuffle register', startFrom, 8000);
+        await shufHost.waitFor((m) => m.event === 'getGlobalSettings', 'shuffle getGlobal', startFrom, 3000);
+        shufHost.sendGlobalSettings(shufState);
+        const piFrom = shufHost.log.length;
+        shufHost.openPi('pi-shuffle');
+        shufHost.sendToPlugin({ type: 'getStatus' });
+        await shufHost.waitForStatus((s) => s.phase === 'ready' && s.screensaver.items.length === 3, 'shuffle ready', piFrom, 30000);
+        const infoShuf = new Set();
+        let from = shufHost.log.length;
+        appearRun(shufHost, 'shufdeck', infoShuf);
+        let status = await shufHost.waitForStatus((s) => s.phase === 'ready' && s.coverage.used === 15, 'shuffle 15 keys', from, 15000);
+        eq(status.screensaver.shuffle, true, 'saved shuffle setting is reported');
+        eq(status.screensaver.items[0].intervalSec, 30, 'per-item interval saved');
+        eq(status.screensaver.items[0].fit, 'fit', 'per-item fit saved');
+        eq(status.screensaver.items[1].intervalSec, undefined, 'default item has no interval override');
+        eq(status.screensaver.items[2].fit, 'fill', 'explicit fill override saved');
+        from = shufHost.log.length;
+        shufHost.sendToPlugin({ type: 'setSaverItemOptions', id: gifItemId, intervalSec: 45 });
+        let err = await shufHost.waitFor(
+          (m) => m.event === 'sendToPropertyInspector' && m.payload && m.payload.type === 'error',
+          'shuffle interval error', from, 3000
+        );
+        check(/Default, 30 seconds/.test(err.payload.message), 'invalid item interval explains the choices');
+        from = shufHost.log.length;
+        shufHost.sendToPlugin({ type: 'setSaverItemOptions', id: pngItemId, fit: 'zoom' });
+        err = await shufHost.waitFor(
+          (m) => m.event === 'sendToPropertyInspector' && m.payload && m.payload.type === 'error',
+          'shuffle fit error', from, 3000
+        );
+        check(/Default, Fill, or Fit/.test(err.payload.message), 'invalid item fit explains the choices');
+        from = shufHost.log.length;
+        shufHost.sendToPlugin({ type: 'setSaverOptions', shuffle: false });
+        status = await shufHost.waitForStatus((s) => s.screensaver.shuffle === false, 'shuffle off', from, 3000);
+        from = shufHost.log.length;
+        shufHost.sendToPlugin({ type: 'startScreensaver' });
+        status = await shufHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.currentId === gifItemId,
+          'saver item 0', from, 12000
+        );
+        eq(status.gif.fit, 'fit', 'current item fit override renders with Fit');
+        check(status.screensaver.nextChangeMs > 1000, 'per-item override time is longer than the default test interval');
+        const remainingBefore = status.screensaver.nextChangeMs;
+        from = shufHost.log.length;
+        shufHost.sendToPlugin({ type: 'setSaverOptions', intervalSec: 300 });
+        status = await shufHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.intervalSec === 300,
+          'global interval 300', from, 3000
+        );
+        check(status.screensaver.nextChangeMs > 700 && status.screensaver.nextChangeMs <= remainingBefore + 40,
+          'global interval change keeps the per-item countdown running');
+        from = shufHost.log.length;
+        status = await shufHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.currentId === pngItemId,
+          'saver item 1', from, 8000
+        );
+        eq(status.gif.fit, 'fill', 'item without fit override uses the global Fit');
+        check(status.screensaver.nextChangeMs <= 1000, 'item without time override uses the global test interval');
+        from = shufHost.log.length;
+        shufHost.sendToPlugin({ type: 'setSaverItemOptions', id: pngItemId, fit: 'fit' });
+        status = await shufHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.currentId === pngItemId && s.gif && s.gif.fit === 'fit',
+          'PNG fit override live', from, 12000
+        );
+        eq(status.screensaver.items[1].fit, 'fit', 'PNG fit override saved');
+        from = shufHost.log.length;
+        shufHost.sendToPlugin({ type: 'setSaverItemOptions', id: pngItemId, fit: null });
+        status = await shufHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.currentId === pngItemId && s.gif && s.gif.fit === 'fill',
+          'PNG fit reset', from, 12000
+        );
+        eq('fit' in status.screensaver.items[1], false, 'fit override cleared');
+        from = shufHost.log.length;
+        shufHost.sendToPlugin({ type: 'stopScreensaver' });
+        await shufHost.waitForStatus((s) => s.phase === 'ready' && s.screensaver.active === false, 'shuffle stop', from, 12000);
+        from = shufHost.log.length;
+        shufHost.sendToPlugin({ type: 'setSaverOptions', shuffle: true });
+        await shufHost.waitForStatus((s) => s.screensaver.shuffle === true, 'shuffle on again', from, 3000);
+        from = shufHost.log.length;
+        shufHost.sendToPlugin({ type: 'startScreensaver' });
+        let cur = await shufHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.currentId,
+          'shuffle start', from, 12000
+        );
+        const seq = [cur.screensaver.currentId];
+        while (seq.length < 7) {
+          const wantBefore = cur.screensaver.currentId;
+          const waitFrom = shufHost.log.length;
+          const next = await shufHost.waitForStatus(
+            (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.currentId && s.screensaver.currentId !== wantBefore,
+            'shuffle advance', waitFrom, 12000
+          );
+          seq.push(next.screensaver.currentId);
+          cur = next;
+        }
+        eq(new Set(seq.slice(0, 3)).size, 3, 'first shuffle cycle plays every item once');
+        check(seq.every((id, i) => i === 0 || id !== seq[i - 1]), 'shuffle does not repeat the same item twice in a row');
+        eq(new Set(seq).size, 3, 'shuffle keeps all three items in rotation');
+        const st = JSON.parse(fs.readFileSync(path.join(shufDir, 'state.json'), 'utf8'));
+        eq(st.saver.shuffle, true, 'shuffle persisted');
+        eq(st.saver.items[0].intervalSec, 30, 'per-item interval persisted');
+        eq(st.saver.items[0].fit, 'fit', 'per-item fit persisted');
+        from = shufHost.log.length;
+        shufHost.sendToPlugin({ type: 'stopScreensaver' });
+        await shufHost.waitForStatus((s) => s.phase === 'ready' && s.screensaver.active === false, 'shuffle final stop', from, 12000);
+        eq(shufHost.piRoutingErrors.length, 0, 'no PI routing errors in shuffle host');
+        shufHost.closePi('pi-shuffle');
+      } finally {
+        await stopChild(shufChild);
+        await shufHost.stop();
+      }
+    });
+
+    await step('Scene recovery after a force-close on the screensaver scene', async () => {
+      // 1. A real takeover writes a marker; a force-closed app restarts on the saver scene and must restore the user scene.
+      const recDir = path.join(tmpRoot, 'recoveryData');
+      fs.mkdirSync(path.join(recDir, 'media'), { recursive: true });
+      fs.mkdirSync(path.join(recDir, 'gifs'), { recursive: true });
+      fs.writeFileSync(path.join(recDir, 'media', `${pngItemId}.png`), pngFixture);
+      const recState = {
+        version: 7, gifId: '', gifName: 'Demo animation', gifSize: 0,
+        options: { fit: 'fill', gaps: true, speed: 1 },
+        saver: {
+          running: false, intervalSec: 60, autoStart: false, shuffle: false, idleMinutes: 2,
+          screenOffMinutes: 15, fadeMs: 0, wakeFadeMs: 0,
+          items: [
+            { id: pngItemId, name: 'Blue Pattern.png', kind: 'image', format: 'png', size: pngFixture.length, width: 96, height: 64, frames: 1, durationMs: 0 },
+          ],
+        },
+      };
+      fs.writeFileSync(path.join(recDir, 'state.json'), JSON.stringify(recState));
+      const keyCtx = 'rec-key-2-1';
+      const recHost1 = new MockHost();
+      await recHost1.start();
+      let recChild1 = null;
+      let savedUserAppearance = null;
+      try {
+        const startFrom = recHost1.log.length;
+        recChild1 = spawnPlugin({ pluginDir, dataDir: recDir, tmpRoot, host: recHost1, saverMs: 5000, recoveryMs: 100, takeoverMs: 1200, idleMs: 3600000 });
+        await recHost1.waitFor((m) => m.event === 'registerPlugin' && m.uuid === PLUGIN_UUID, 'recovery register', startFrom, 8000);
+        await recHost1.waitFor((m) => m.event === 'getGlobalSettings', 'recovery getGlobal', startFrom, 3000);
+        recHost1.sendGlobalSettings(recState);
+        const piFrom = recHost1.log.length;
+        recHost1.openPi('pi-recovery-1');
+        recHost1.sendToPlugin({ type: 'getStatus' });
+        await recHost1.waitForStatus((s) => s.phase === 'ready' && s.screensaver.items.length === 1, 'recovery host ready', piFrom, 30000);
+        recHost1.userPage = 1;
+        let from = recHost1.log.length;
+        sendUserKeyAppear(recHost1, keyCtx, 2, 1);
+        savedUserAppearance = recHost1.userAppearances.get(keyCtx);
+        await recHost1.waitForStatus((s) => s.phase === 'ready' && s.coverage.used === 1, 'recovery one key', from, 10000);
+        from = recHost1.log.length;
+        recHost1.sendToPlugin({ type: 'startScreensaver' });
+        await recHost1.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.profileTakeover === 'active' && s.coverage.used === 15,
+          'recovery takeover active', from, 15000
+        );
+        await waitUntil(() => findFullFrameBatch(recHost1, from, 'saverdeck'), 8000, 'recovery saver tiles');
+        const markerPath = path.join(recDir, 'recovery.json');
+        check(fs.existsSync(markerPath), 'takeover writes the scene recovery marker');
+        const marker = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
+        check(Array.isArray(marker.contexts) && marker.contexts.includes('saverdeck-key-0-0') && marker.contexts.length === 15,
+          'marker stores the 15 screensaver key contexts');
+        check(Array.isArray(marker.oldContexts) && marker.oldContexts.includes(keyCtx), 'marker stores the user key contexts');
+        check(Array.isArray(marker.devices) && marker.devices.includes('CN001V3Device'), 'marker stores the deck device');
+        eq(JSON.parse(fs.readFileSync(path.join(recDir, 'state.json'), 'utf8')).saver.running, true, 'saver running is saved before the force-close');
+        await killChildHard(recChild1);
+        recChild1 = null;
+        eq(recHost1.activeProfileTag, 'saverdeck', 'host stays on the screensaver scene after the force-close');
+        const runningState = JSON.parse(fs.readFileSync(path.join(recDir, 'state.json'), 'utf8'));
+        await recHost1.stop();
+
+        const recHost2 = new MockHost();
+        recHost2.userPage = 1;
+        recHost2.savedState = { profile: 'user-scene', page: 1 };
+        if (savedUserAppearance) recHost2.userAppearances.set(keyCtx, savedUserAppearance);
+        await recHost2.start();
+        let recChild2 = null;
+        try {
+          const start2 = recHost2.log.length;
+          recChild2 = spawnPlugin({ pluginDir, dataDir: recDir, tmpRoot, host: recHost2, saverMs: 5000, recoveryMs: 100, takeoverMs: 1200, idleMs: 3600000 });
+          await recHost2.waitFor((m) => m.event === 'registerPlugin' && m.uuid === PLUGIN_UUID, 'recovery2 register', start2, 8000);
+          await recHost2.waitFor((m) => m.event === 'getGlobalSettings', 'recovery2 getGlobal', start2, 3000);
+          recHost2.sendGlobalSettings(runningState);
+          recHost2.openPi('pi-recovery-2');
+          primeSaverScene(recHost2);
+          const restoreReq = await recHost2.waitFor(
+            (m) => m.event === 'switchToProfile' && m.payload && m.payload.profile === '',
+            'startup recovery restore request', start2, 5000
+          );
+          eq(restoreReq.device, 'CN001V3Device', 'startup recovery restores the deck device');
+          await waitUntil(() => recHost2.restoredState && recHost2.restoredState.profile === 'user-scene' && recHost2.restoredState.page === 1,
+            3000, 'host restored the saved user scene');
+          await waitUntil(() => recHost2.sentLog.some((m) => m.event === 'willAppear' && m.context === keyCtx), 5000, 'user key returns after startup recovery');
+          const status2 = await recHost2.waitForStatus(
+            (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.profileTakeover === 'active' && s.coverage.used === 15,
+            'saver resumes after recovery', start2, 20000
+          );
+          eq(status2.sceneRecovery, '', 'scene recovery finished');
+          const switches = recHost2.log.slice(start2).filter((m) => m.event === 'switchToProfile');
+          check(switches.filter((m) => m.payload && m.payload.profile === '').length >= 1, 'startup scene recovery requested a restore');
+          check(switches.some((m) => m.payload && m.payload.profile === 'GIF Deck Screensaver'), 'saver resumes takeover after recovery');
+          const pressFrom = recHost2.log.length;
+          recHost2.send({ event: 'keyUp', action: TILE_UUID, context: 'saverdeck-key-3-2', payload: {} });
+          await recHost2.waitForStatus((s) => s.screensaver.active === true && s.screensaver.pressCount === 1, 'recovery saver first click', pressFrom, 3000);
+          await sleep(150);
+          const pressFrom2 = recHost2.log.length;
+          recHost2.send({ event: 'keyUp', action: TILE_UUID, context: 'saverdeck-key-1-0', payload: {} });
+          await recHost2.waitForStatus(
+            (s) => s.phase === 'ready' && s.screensaver.active === false && s.coverage.used === 1,
+            'recovery saver stopped', pressFrom2, 20000
+          );
+          check(!fs.existsSync(markerPath), 'scene recovery marker is cleared after the restored scene returns');
+          eq(recHost2.piRoutingErrors.length, 0, 'no PI routing errors in recovery host');
+          recHost2.closePi('pi-recovery-2');
+        } finally {
+          await stopChild(recChild2);
+          await recHost2.stop();
+        }
+      } finally {
+        await stopChild(recChild1);
+        try { await recHost1.stop(); } catch (_) { /* ignore */ }
+      }
+
+      // 2. A stale marker next to a user scene is cleared without a profile switch.
+      const staleDir = path.join(tmpRoot, 'recoveryStale');
+      fs.mkdirSync(path.join(staleDir, 'media'), { recursive: true });
+      fs.mkdirSync(path.join(staleDir, 'gifs'), { recursive: true });
+      fs.writeFileSync(path.join(staleDir, 'media', `${pngItemId}.png`), pngFixture);
+      fs.writeFileSync(path.join(staleDir, 'state.json'), JSON.stringify({ ...recState, version: 7, saver: { ...recState.saver, items: recState.saver.items } }));
+      fs.writeFileSync(path.join(staleDir, 'recovery.json'), JSON.stringify({
+        version: 1, at: Date.now(), devices: ['CN001V3Device'],
+        contexts: saverSceneContexts('saverdeck'), oldContexts: ['stale-key-2-1'],
+      }));
+      const staleHost = new MockHost();
+      await staleHost.start();
+      let staleChild = null;
+      try {
+        const startFrom = staleHost.log.length;
+        staleChild = spawnPlugin({ pluginDir, dataDir: staleDir, tmpRoot, host: staleHost, saverMs: 5000, recoveryMs: 100, idleMs: 3600000 });
+        await staleHost.waitFor((m) => m.event === 'registerPlugin' && m.uuid === PLUGIN_UUID, 'stale register', startFrom, 8000);
+        await staleHost.waitFor((m) => m.event === 'getGlobalSettings', 'stale getGlobal', startFrom, 3000);
+        staleHost.sendGlobalSettings(recState);
+        const piFrom = staleHost.log.length;
+        staleHost.openPi('pi-stale');
+        sendUserKeyAppear(staleHost, 'stale-key-2-1', 2, 1);
+        const status = await staleHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.sceneRecovery === '' && s.coverage.used === 1,
+          'stale marker cleared', piFrom, 15000
+        );
+        eq(status.screensaver.active, false, 'stale recovery does not start the saver');
+        eq(staleHost.log.slice(startFrom).filter((m) => m.event === 'switchToProfile').length, 0, 'stale recovery sends no profile switch');
+        check(!fs.existsSync(path.join(staleDir, 'recovery.json')), 'stale recovery marker is removed');
+        staleHost.closePi('pi-stale');
+      } finally {
+        await stopChild(staleChild);
+        await staleHost.stop();
+      }
+
+      // 3. If the host ignores every restore, recovery fails safely: marker kept, no takeover loop, clear panel status.
+      const failDir = path.join(tmpRoot, 'recoveryFail');
+      fs.mkdirSync(path.join(failDir, 'media'), { recursive: true });
+      fs.mkdirSync(path.join(failDir, 'gifs'), { recursive: true });
+      fs.writeFileSync(path.join(failDir, 'media', `${pngItemId}.png`), pngFixture);
+      fs.writeFileSync(path.join(failDir, 'state.json'), JSON.stringify(recState));
+      fs.writeFileSync(path.join(failDir, 'recovery.json'), JSON.stringify({
+        version: 1, at: Date.now(), devices: ['CN001V3Device'],
+        contexts: saverSceneContexts('saverdeck'), oldContexts: ['fail-key-2-1'],
+      }));
+      const failHost = new MockHost();
+      failHost.ignoreRestoreCount = 999;
+      await failHost.start();
+      let failChild = null;
+      try {
+        const startFrom = failHost.log.length;
+        failChild = spawnPlugin({ pluginDir, dataDir: failDir, tmpRoot, host: failHost, saverMs: 5000, recoveryMs: 80, takeoverMs: 800, idleMs: 3600000 });
+        await failHost.waitFor((m) => m.event === 'registerPlugin' && m.uuid === PLUGIN_UUID, 'fail register', startFrom, 8000);
+        await failHost.waitFor((m) => m.event === 'getGlobalSettings', 'fail getGlobal', startFrom, 3000);
+        failHost.sendGlobalSettings(recState);
+        const piFrom = failHost.log.length;
+        failHost.openPi('pi-fail');
+        primeSaverScene(failHost);
+        let status = await failHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.sceneRecovery === 'failed' && s.coverage.used === 15,
+          'scene recovery failed status', piFrom, 8000
+        );
+        eq(status.screensaver.active, false, 'failed recovery does not start the saver');
+        const restoreReqs = failHost.log.slice(startFrom).filter((m) => m.event === 'switchToProfile' && m.payload && m.payload.profile === '');
+        eq(restoreReqs.length, 3, 'scene recovery retries three times');
+        eq(failHost.log.slice(startFrom).filter((m) => m.event === 'switchToProfile' && m.payload && m.payload.profile === 'GIF Deck Screensaver').length, 0,
+          'failed recovery does not switch back into the saver scene');
+        await sleep(600);
+        eq(failHost.log.slice(startFrom).filter((m) => m.event === 'switchToProfile' && m.payload && m.payload.profile === 'GIF Deck Screensaver').length, 0,
+          'failed recovery never starts a takeover loop');
+        check(fs.existsSync(path.join(failDir, 'recovery.json')), 'failed recovery keeps the marker for the next start');
+        check(failHost.log.slice(startFrom).some((m) => m.event === 'setImage' && m.context && m.context.startsWith('saverdeck-key-')),
+          'main GIF paints on the visible keys after recovery fails');
+        failHost.closePi('pi-fail');
+      } finally {
+        await stopChild(failChild);
+        await failHost.stop();
+      }
+
+      // 4. If no keys arrive after startup, the marker is kept and scene changes are skipped until user keys prove the scene.
+      const noKeyDir = path.join(tmpRoot, 'recoveryNoKeys');
+      fs.mkdirSync(path.join(noKeyDir, 'media'), { recursive: true });
+      fs.mkdirSync(path.join(noKeyDir, 'gifs'), { recursive: true });
+      fs.writeFileSync(path.join(noKeyDir, 'media', `${pngItemId}.png`), pngFixture);
+      fs.writeFileSync(path.join(noKeyDir, 'state.json'), JSON.stringify(recState));
+      const noKeyMarker = path.join(noKeyDir, 'recovery.json');
+      fs.writeFileSync(noKeyMarker, JSON.stringify({
+        version: 1, at: Date.now(), devices: ['CN001V3Device'],
+        contexts: saverSceneContexts('saverdeck'), oldContexts: ['nokey-key-2-1'],
+      }));
+      const noKeyHost = new MockHost();
+      await noKeyHost.start();
+      let noKeyChild = null;
+      try {
+        const startFrom = noKeyHost.log.length;
+        noKeyChild = spawnPlugin({ pluginDir, dataDir: noKeyDir, tmpRoot, host: noKeyHost, saverMs: 5000, recoveryMs: 80, takeoverMs: 800, idleMs: 3600000 });
+        await noKeyHost.waitFor((m) => m.event === 'registerPlugin' && m.uuid === PLUGIN_UUID, 'nokey register', startFrom, 8000);
+        await noKeyHost.waitFor((m) => m.event === 'getGlobalSettings', 'nokey getGlobal', startFrom, 3000);
+        noKeyHost.sendGlobalSettings(recState);
+        const piFrom = noKeyHost.log.length;
+        noKeyHost.openPi('pi-nokey');
+        let status = await noKeyHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.sceneRecovery === 'failed',
+          'startup without keys keeps the marker', piFrom, 5000
+        );
+        check(fs.existsSync(noKeyMarker), 'startup timeout without keys keeps the recovery marker');
+        eq(noKeyHost.log.slice(startFrom).filter((m) => m.event === 'switchToProfile').length, 0, 'startup without keys sends no scene switch');
+        const from = noKeyHost.log.length;
+        sendUserKeyAppear(noKeyHost, 'nokey-key-2-1', 2, 1);
+        status = await noKeyHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.sceneRecovery === '' && s.coverage.used === 1,
+          'late user key clears the marker', from, 10000
+        );
+        check(!fs.existsSync(noKeyMarker), 'a user scene key clears the stale recovery marker');
+        noKeyHost.closePi('pi-nokey');
+      } finally {
+        await stopChild(noKeyChild);
+        await noKeyHost.stop();
+      }
+
+      // 5. A switch applied after the 1.5 s timeout still writes a fresh marker, so a force-close on that scene recovers.
+      const lateRecDir = path.join(tmpRoot, 'recoveryLateSwitch');
+      fs.mkdirSync(path.join(lateRecDir, 'media'), { recursive: true });
+      fs.mkdirSync(path.join(lateRecDir, 'gifs'), { recursive: true });
+      fs.writeFileSync(path.join(lateRecDir, 'media', `${pngItemId}.png`), pngFixture);
+      fs.writeFileSync(path.join(lateRecDir, 'state.json'), JSON.stringify(recState));
+      const lateKeyCtx = 'late-rec-key-2-1';
+      const lateHost1 = new MockHost();
+      lateHost1.switchDelayMs = 450;
+      await lateHost1.start();
+      let lateChild1 = null;
+      try {
+        const startFrom = lateHost1.log.length;
+        lateChild1 = spawnPlugin({ pluginDir, dataDir: lateRecDir, tmpRoot, host: lateHost1, saverMs: 5000, recoveryMs: 80, takeoverMs: 120, idleMs: 3600000 });
+        await lateHost1.waitFor((m) => m.event === 'registerPlugin' && m.uuid === PLUGIN_UUID, 'late recovery register', startFrom, 8000);
+        await lateHost1.waitFor((m) => m.event === 'getGlobalSettings', 'late recovery getGlobal', startFrom, 3000);
+        lateHost1.sendGlobalSettings(recState);
+        const piFrom = lateHost1.log.length;
+        lateHost1.openPi('pi-late-rec-1');
+        let from = lateHost1.log.length;
+        sendUserKeyAppear(lateHost1, lateKeyCtx, 2, 1);
+        const lateUserAppearance = lateHost1.userAppearances.get(lateKeyCtx);
+        await lateHost1.waitForStatus((s) => s.phase === 'ready' && s.coverage.used === 1, 'late recovery one key', from, 10000);
+        from = lateHost1.log.length;
+        lateHost1.sendToPlugin({ type: 'startScreensaver' });
+        await lateHost1.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.profileTakeover === 'unavailable' && s.coverage.used === 1,
+          'late recovery timeout first', from, 5000
+        );
+        await lateHost1.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.profileTakeover === 'active' && s.coverage.used === 15,
+          'late recovery switch applied', from, 5000
+        );
+        await waitUntil(() => findFullFrameBatch(lateHost1, from, 'saverdeck'), 8000, 'late recovery tiles');
+        const lateMarkerPath = path.join(lateRecDir, 'recovery.json');
+        check(fs.existsSync(lateMarkerPath), 'late switch writes a new recovery marker after the timeout');
+        const lateMarker = JSON.parse(fs.readFileSync(lateMarkerPath, 'utf8'));
+        eq(lateMarker.contexts.length, 15, 'late switch marker stores all 15 screensaver key contexts');
+        check(lateMarker.contexts.includes('saverdeck-key-0-0'), 'late switch marker stores the screensaver key contexts');
+        check(lateMarker.oldContexts.includes(lateKeyCtx), 'late switch marker stores the user key context');
+        await killChildHard(lateChild1);
+        lateChild1 = null;
+        const lateRunning = JSON.parse(fs.readFileSync(path.join(lateRecDir, 'state.json'), 'utf8'));
+        eq(lateRunning.saver.running, true, 'late switch saved the running saver');
+        await lateHost1.stop();
+
+        const lateHost2 = new MockHost();
+        lateHost2.userPage = 1;
+        lateHost2.savedState = { profile: 'user-scene', page: 1 };
+        lateHost2.userAppearances.set(lateKeyCtx, lateUserAppearance);
+        await lateHost2.start();
+        let lateChild2 = null;
+        try {
+          const start2 = lateHost2.log.length;
+          lateChild2 = spawnPlugin({ pluginDir, dataDir: lateRecDir, tmpRoot, host: lateHost2, saverMs: 5000, recoveryMs: 80, takeoverMs: 120, idleMs: 3600000 });
+          await lateHost2.waitFor((m) => m.event === 'registerPlugin' && m.uuid === PLUGIN_UUID, 'late recovery2 register', start2, 8000);
+          await lateHost2.waitFor((m) => m.event === 'getGlobalSettings', 'late recovery2 getGlobal', start2, 3000);
+          lateHost2.sendGlobalSettings(lateRunning);
+          lateHost2.openPi('pi-late-rec-2');
+          primeSaverScene(lateHost2);
+          const req = await lateHost2.waitFor(
+            (m) => m.event === 'switchToProfile' && m.payload && m.payload.profile === '',
+            'late recovery startup restore', start2, 5000
+          );
+          eq(req.device, 'CN001V3Device', 'late switch recovery restores the deck device');
+          await waitUntil(() => lateHost2.restoredState && lateHost2.restoredState.profile === 'user-scene', 3000, 'late switch recovery restored the user scene');
+          await waitUntil(() => lateHost2.sentLog.some((m) => m.event === 'willAppear' && m.context === lateKeyCtx), 5000, 'late switch user key returns');
+          const status2 = await lateHost2.waitForStatus(
+            (s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.profileTakeover === 'active' && s.coverage.used === 15,
+            'late switch saver resumes after recovery', start2, 20000
+          );
+          eq(status2.sceneRecovery, '', 'late switch scene recovery finished');
+          const pressFrom = lateHost2.log.length;
+          lateHost2.send({ event: 'keyUp', action: TILE_UUID, context: 'saverdeck-key-3-2', payload: {} });
+          await lateHost2.waitForStatus((s) => s.screensaver.active === true && s.screensaver.pressCount === 1, 'late recovery first click', pressFrom, 3000);
+          await sleep(150);
+          const pressFrom2 = lateHost2.log.length;
+          lateHost2.send({ event: 'keyUp', action: TILE_UUID, context: 'saverdeck-key-1-0', payload: {} });
+          await lateHost2.waitForStatus(
+            (s) => s.phase === 'ready' && s.screensaver.active === false && s.coverage.used === 1,
+            'late recovery saver stopped', pressFrom2, 20000
+          );
+          check(!fs.existsSync(lateMarkerPath), 'late switch recovery marker clears after stop');
+          lateHost2.closePi('pi-late-rec-2');
+        } finally {
+          await stopChild(lateChild2);
+          await lateHost2.stop();
+        }
+      } finally {
+        await stopChild(lateChild1);
+        try { await lateHost1.stop(); } catch (_) { /* ignore */ }
+      }
+    });
+
+    await step('Playlist backup export, restore and bad-backup rejection', async () => {
+      const bakDir = path.join(tmpRoot, 'backupData');
+      const bakMedia = path.join(bakDir, 'media');
+      const bakGifs = path.join(bakDir, 'gifs');
+      fs.mkdirSync(bakMedia, { recursive: true });
+      fs.mkdirSync(bakGifs, { recursive: true });
+      fs.writeFileSync(path.join(bakGifs, `${gifItemId}.gif`), uploadGif);
+      fs.writeFileSync(path.join(bakMedia, `${gifItemId}.gif`), uploadGif);
+      fs.writeFileSync(path.join(bakMedia, `${pngItemId}.png`), pngFixture);
+      fs.writeFileSync(path.join(bakMedia, `${jpgItemId}.jpg`), jpgFixture);
+      const bakState = {
+        version: 7, gifId: gifItemId, gifName: 'Main Keep.gif', gifSize: uploadGif.length,
+        options: { fit: 'fill', gaps: true, speed: 1.5 },
+        saver: {
+          running: false, intervalSec: 120, autoStart: false, shuffle: true, idleMinutes: 4,
+          screenOffMinutes: 45, fadeMs: 1000, wakeFadeMs: 250,
+          items: [
+            { id: gifItemId, name: 'Loop Animation.gif', kind: 'gif', format: 'gif', size: uploadGif.length, width: 200, height: 112, frames: 12, durationMs: 1200, intervalSec: 120, fit: 'fit' },
+            { id: pngItemId, name: 'Blue Pattern.png', kind: 'image', format: 'png', size: pngFixture.length, width: 96, height: 64, frames: 1, durationMs: 0 },
+            { id: jpgItemId, name: 'Warm Photo.jpg', kind: 'image', format: 'jpeg', size: jpgFixture.length, width: 80, height: 60, frames: 1, durationMs: 0, intervalSec: 30, fit: 'fill' },
+          ],
+        },
+      };
+      fs.writeFileSync(path.join(bakDir, 'state.json'), JSON.stringify(bakState));
+      const bakHost = new MockHost();
+      await bakHost.start();
+      let bakChild = null;
+      const statusOn = async (h) => {
+        const from = h.log.length;
+        h.sendToPlugin({ type: 'getStatus' });
+        const msg = await h.waitFor(
+          (m) => m.event === 'sendToPropertyInspector' && m.payload && m.payload.type === 'status',
+          'backup host status', from, 5000
+        );
+        return msg.payload;
+      };
+      const importBackup = async (h, data, name, label, chunkSize) => {
+        const transferId = 'imp' + Math.random().toString(36).slice(2, 10);
+        const stepSize = chunkSize || 20000;
+        let from = h.log.length;
+        h.sendToPlugin({ type: 'backupImportStart', transferId, name, size: data.length });
+        await h.waitFor(
+          (m) => m.event === 'sendToPropertyInspector' && m.payload && m.payload.type === 'backupImportReady' && m.payload.transferId === transferId,
+          label + ' backupImportReady', from, 5000
+        );
+        for (let off = 0; off < data.length; off += stepSize) {
+          const end = Math.min(off + stepSize, data.length);
+          from = h.log.length;
+          h.sendToPlugin({ type: 'backupImportChunk', transferId, data: data.subarray(off, end).toString('base64') });
+          await h.waitFor(
+            (m) => m.event === 'sendToPropertyInspector' && m.payload && m.payload.type === 'backupImportAck' &&
+              m.payload.transferId === transferId && m.payload.received === end,
+            label + ' backupImportAck', from, 5000
+          );
+        }
+        from = h.log.length;
+        h.sendToPlugin({ type: 'backupImportEnd', transferId });
+        const doneMsg = await h.waitFor(
+          (m) => m.event === 'sendToPropertyInspector' && m.payload && m.payload.type === 'backupImportDone' && m.payload.transferId === transferId,
+          label + ' backupImportDone', from, 30000
+        );
+        return doneMsg.payload;
+      };
+      const buildBackup = (header, parts) => {
+        const headerJson = Buffer.from(JSON.stringify(header), 'utf8');
+        const prefix = Buffer.alloc(12);
+        Buffer.from('GFDBKUP1', 'ascii').copy(prefix, 0);
+        prefix.writeUInt32BE(headerJson.length, 8);
+        return Buffer.concat([prefix, headerJson, ...parts]);
+      };
+      try {
+        const startFrom = bakHost.log.length;
+        bakChild = spawnPlugin({ pluginDir, dataDir: bakDir, tmpRoot, host: bakHost, saverMs: 5000, idleMs: 3600000, backupChunk: 4096 });
+        await bakHost.waitFor((m) => m.event === 'registerPlugin' && m.uuid === PLUGIN_UUID, 'backup register', startFrom, 8000);
+        await bakHost.waitFor((m) => m.event === 'getGlobalSettings', 'backup getGlobal', startFrom, 3000);
+        bakHost.sendGlobalSettings(bakState);
+        const piFrom = bakHost.log.length;
+        bakHost.openPi('pi-backup');
+        bakHost.sendToPlugin({ type: 'getStatus' });
+        await bakHost.waitForStatus((s) => s.phase === 'ready' && s.screensaver.items.length === 3 && s.gif && s.gif.name === 'Main Keep.gif', 'backup host ready', piFrom, 30000);
+        const infoBak = new Set();
+        let from = bakHost.log.length;
+        appearRun(bakHost, 'bakdeck', infoBak);
+        let status = await bakHost.waitForStatus((s) => s.phase === 'ready' && s.coverage.used === 15, 'backup 15 keys', from, 15000);
+        eq(status.backupBusy, false, 'no backup job at start');
+
+        // Export the playlist and settings.
+        from = bakHost.log.length;
+        bakHost.sendToPlugin({ type: 'backupExportStart', transferId: 'exp-main' });
+        const ready = await bakHost.waitFor(
+          (m) => m.event === 'sendToPropertyInspector' && m.payload && m.payload.type === 'backupReady' && m.payload.transferId === 'exp-main',
+          'main backupReady', from, 5000
+        );
+        check(/\.gifdeck-backup$/.test(ready.payload.name), 'backup file name uses the .gifdeck-backup extension');
+        check(ready.payload.itemCount === 3, 'backup ready reports 3 items');
+        status = await statusOn(bakHost);
+        eq(status.backupBusy, true, 'status reports an active backup');
+        eq(status.backup && status.backup.kind, 'export', 'status reports the export kind');
+        let mutFrom = bakHost.log.length;
+        bakHost.sendToPlugin({ type: 'uploadStart', uploadId: 'during-backup', name: 'Blocked.png', size: pngFixture.length, target: 'playlist' });
+        let mErr = await bakHost.waitFor(
+          (m) => m.event === 'sendToPropertyInspector' && m.payload && m.payload.type === 'error',
+          'upload blocked during backup', mutFrom, 3000
+        );
+        check(/backup to finish first/i.test(mErr.payload.message), 'upload is blocked while a backup runs');
+        mutFrom = bakHost.log.length;
+        bakHost.sendToPlugin({ type: 'setSaverOptions', shuffle: false });
+        mErr = await bakHost.waitFor(
+          (m) => m.event === 'sendToPropertyInspector' && m.payload && m.payload.type === 'error',
+          'options blocked during backup', mutFrom, 3000
+        );
+        check(/backup to finish first/i.test(mErr.payload.message), 'saver options are blocked while a backup runs');
+        const chunks = [];
+        let sent = 0;
+        let pulls = 0;
+        while (sent < ready.payload.size) {
+          mutFrom = bakHost.log.length;
+          bakHost.sendToPlugin({ type: 'backupExportPull', transferId: 'exp-main' });
+          const chunkMsg = await bakHost.waitFor(
+            (m) => m.event === 'sendToPropertyInspector' && m.payload && m.payload.type === 'backupChunk' && m.payload.transferId === 'exp-main',
+            'main backupChunk', mutFrom, 5000
+          );
+          chunks.push(Buffer.from(chunkMsg.payload.data, 'base64'));
+          sent = chunkMsg.payload.sent;
+          pulls += 1;
+          if (chunkMsg.payload.done) break;
+          if (pulls > 5000) throw new Error('Too many backup chunks');
+        }
+        const backupBuf = Buffer.concat(chunks);
+        eq(sent, ready.payload.size, 'export reaches the reported backup size');
+        eq(backupBuf.length, ready.payload.size, 'exported bytes match the reported size');
+        check(pulls >= 2, 'export streams the backup in several chunks');
+        check(backupBuf.subarray(0, 8).equals(Buffer.from('GFDBKUP1', 'ascii')), 'backup starts with the magic header');
+        const headerLen = backupBuf.readUInt32BE(8);
+        const header = JSON.parse(backupBuf.subarray(12, 12 + headerLen).toString('utf8'));
+        eq(header.format, 'gifdeck-backup', 'backup header format');
+        eq(header.version, 1, 'backup header version');
+        eq(header.appVersion, '1.7.0', 'backup header app version');
+        eq(header.items.length, 3, 'backup header item count');
+        eq(header.items[0].name, 'Loop Animation.gif', 'backup header keeps names');
+        eq(header.items[0].intervalSec, 120, 'backup header keeps per-item time');
+        eq(header.items[0].fit, 'fit', 'backup header keeps per-item fit');
+        eq(header.items[2].intervalSec, 30, 'backup header keeps the second override');
+        eq(header.saver.intervalSec, 120, 'backup header keeps the global interval');
+        eq(header.saver.autoStart, false, 'backup header keeps auto-start');
+        eq(header.saver.shuffle, true, 'backup header keeps shuffle');
+        eq(header.saver.idleMinutes, 4, 'backup header keeps idle minutes');
+        eq(header.saver.screenOffMinutes, 45, 'backup header keeps screen-off minutes');
+        eq(header.saver.fadeMs, 1000, 'backup header keeps fade');
+        eq(header.saver.wakeFadeMs, 250, 'backup header keeps wake fade');
+        check(!('running' in header.saver), 'backup does not include the running flag');
+        check(!('gifId' in header) && !('options' in header), 'backup does not include the main GIF or playback options');
+        let dataOff = 12 + headerLen;
+        const mediaById = {};
+        for (const it of header.items) {
+          mediaById[it.id] = backupBuf.subarray(dataOff, dataOff + it.size);
+          dataOff += it.size;
+        }
+        eq(dataOff, backupBuf.length, 'backup media fills the file exactly');
+        check(mediaById[gifItemId].equals(uploadGif), 'backup holds the GIF bytes');
+        check(mediaById[pngItemId].equals(pngFixture), 'backup holds the PNG bytes');
+        check(mediaById[jpgItemId].equals(jpgFixture), 'backup holds the JPG bytes');
+        status = await statusOn(bakHost);
+        eq(status.backupBusy, false, 'backup job clears after the last chunk');
+
+        // Change the main GIF and playlist settings, then add an extra item.
+        const extraPng = makeStillPngVariant();
+        const extraId = shaId(extraPng);
+        const extraDone = (await uploadViaPI(extraPng, 'Extra Pattern.png', 'playlist', bakHost)).payload;
+        eq(extraDone.ok, true, 'extra item added before restore');
+        for (const opts of [
+          { type: 'setSaverOptions', intervalSec: 30 },
+          { type: 'setSaverOptions', autoStart: true },
+          { type: 'setSaverOptions', shuffle: false },
+          { type: 'setSaverOptions', screenOffMinutes: 15 },
+          { type: 'setSaverOptions', fadeMs: 500 },
+          { type: 'setSaverOptions', wakeFadeMs: 0 },
+          { type: 'setSaverOptions', idleMinutes: 2 },
+          { type: 'setOptions', options: { fit: 'fit', gaps: false, speed: 1 } },
+        ]) {
+          from = bakHost.log.length;
+          bakHost.sendToPlugin(opts);
+          await sleep(30);
+        }
+        from = bakHost.log.length;
+        bakHost.sendToPlugin({ type: 'getStatus' });
+        status = await bakHost.waitForStatus((s) => s.phase === 'ready' && s.screensaver.items.length === 4 && s.options.fit === 'fit' && s.screensaver.shuffle === false, 'backup modified state', from, 10000);
+        // Start the saver to confirm restore stops it.
+        from = bakHost.log.length;
+        bakHost.sendToPlugin({ type: 'startScreensaver' });
+        await bakHost.waitForStatus((s) => s.phase === 'ready' && s.screensaver.active === true && s.screensaver.items.length === 4, 'saver before restore', from, 12000);
+
+        // Restore the backup while the saver runs.
+        const restored = await importBackup(bakHost, backupBuf, ready.payload.name, 'restore', 20000);
+        eq(restored.ok, true, 'valid backup restores');
+        eq(restored.itemCount, 3, 'restore reports 3 playlist items');
+        status = await bakHost.waitForStatus(
+          (s) => s.phase === 'ready' && s.screensaver.active === false && s.screensaver.items.length === 3 && s.gif && s.gif.name === 'Main Keep.gif',
+          'restored status', from, 30000
+        );
+        eq(status.screensaver.running, false, 'restore stops the saver');
+        eq(status.screensaver.items.map((i) => i.id).join(','), [gifItemId, pngItemId, jpgItemId].join(','), 'restore replaces the playlist in order');
+        eq(status.screensaver.items[0].intervalSec, 120, 'restore keeps the GIF per-item time');
+        eq(status.screensaver.items[0].fit, 'fit', 'restore keeps the GIF per-item fit');
+        eq(status.screensaver.items[2].intervalSec, 30, 'restore keeps the JPG per-item time');
+        eq(status.screensaver.items[2].fit, 'fill', 'restore keeps the JPG per-item fit');
+        eq(status.screensaver.intervalSec, 120, 'restore brings back the global interval');
+        eq(status.screensaver.autoStart, false, 'restore brings back auto-start');
+        eq(status.screensaver.shuffle, true, 'restore brings back shuffle');
+        eq(status.screensaver.idleMinutes, 4, 'restore brings back idle minutes');
+        eq(status.screensaver.screenOffMinutes, 45, 'restore brings back screen-off minutes');
+        eq(status.screensaver.fadeMs, 1000, 'restore brings back fade');
+        eq(status.screensaver.wakeFadeMs, 250, 'restore brings back wake fade');
+        eq(status.gif.name, 'Main Keep.gif', 'restore keeps the main GIF');
+        eq(status.options.fit, 'fit', 'restore keeps the main playback fit');
+        eq(status.options.gaps, false, 'restore keeps the main playback gaps');
+        eq(status.options.speed, 1, 'restore keeps the main playback speed');
+        eq(fs.readdirSync(bakDir).filter((n) => n.startsWith('backup-import-')).length, 0, 'restore removes its temporary files');
+        check(!fs.existsSync(path.join(bakMedia, `${extraId}.png`)), 'restore prunes the old extra playlist file');
+        check(fs.readFileSync(path.join(bakMedia, `${gifItemId}.gif`)).equals(uploadGif), 'restored GIF bytes match');
+        check(fs.readFileSync(path.join(bakMedia, `${pngItemId}.png`)).equals(pngFixture), 'restored PNG bytes match');
+        check(fs.readFileSync(path.join(bakMedia, `${jpgItemId}.jpg`)).equals(jpgFixture), 'restored JPG bytes match');
+        const diskAfter = JSON.parse(fs.readFileSync(path.join(bakDir, 'state.json'), 'utf8'));
+        eq(diskAfter.version, 7, 'restored disk state is version 7');
+        eq(diskAfter.saver.shuffle, true, 'restored disk state keeps shuffle');
+        eq(diskAfter.gifName, 'Main Keep.gif', 'restored disk state keeps the main GIF');
+
+        // Bad backups are rejected and leave the restored playlist and main GIF alone.
+        const badHeaderBase = {
+          format: 'gifdeck-backup', version: 1, createdAt: new Date().toISOString(), appVersion: '1.7.0',
+          saver: { intervalSec: 60, autoStart: true, shuffle: false, idleMinutes: 2, screenOffMinutes: 15, fadeMs: 500, wakeFadeMs: 0 },
+          items: [{ name: 'Blue Pattern.png', kind: 'image', format: 'png', size: pngFixture.length, width: 96, height: 64, frames: 1, durationMs: 0 }],
+        };
+        const newer = buildBackup({ ...badHeaderBase, version: 99 }, [pngFixture]);
+        let bad = await importBackup(bakHost, newer, 'Newer.gifdeck-backup', 'newer backup');
+        eq(bad.ok, false, 'newer backup version is rejected');
+        check(/newer GIF Deck version/i.test(bad.message || ''), 'newer backup error explains the version');
+        bad = await importBackup(bakHost, backupBuf.subarray(0, backupBuf.length - 10), 'Cut.gifdeck-backup', 'cut backup');
+        eq(bad.ok, false, 'cut-off backup is rejected');
+        check(/cut off|damaged/i.test(bad.message || ''), 'cut-off backup error explains the problem');
+        bad = await importBackup(bakHost, Buffer.concat([backupBuf, Buffer.from([0])]), 'Extra.gifdeck-backup', 'extra data backup');
+        eq(bad.ok, false, 'extra trailing data is rejected');
+        check(/extra data/i.test(bad.message || ''), 'extra data error explains the problem');
+        const notMagic = Buffer.concat([Buffer.from('NOTMAGIC', 'ascii'), Buffer.alloc(12)]);
+        bad = await importBackup(bakHost, notMagic, 'Not.gifdeck-backup', 'not a backup');
+        eq(bad.ok, false, 'file without the magic header is rejected');
+        check(/not a GIF Deck backup/i.test(bad.message || ''), 'bad magic error explains the file type');
+        const badMedia = buildBackup({ ...badHeaderBase, items: [{ name: 'Bad.png', kind: 'image', format: 'png', size: 4, width: 1, height: 1, frames: 1, durationMs: 0 }] }, [Buffer.from('abcd')]);
+        bad = await importBackup(bakHost, badMedia, 'BadMedia.gifdeck-backup', 'bad media backup');
+        eq(bad.ok, false, 'invalid media item is rejected');
+        check(/valid GIF, PNG, or JPEG/i.test(bad.message || ''), 'bad media error explains the item');
+        const dupPng = Buffer.from(pngFixture);
+        const dupItems = [
+          { name: 'One.png', kind: 'image', format: 'png', size: dupPng.length, width: 96, height: 64, frames: 1, durationMs: 0 },
+          { name: 'Two.png', kind: 'image', format: 'png', size: dupPng.length, width: 96, height: 64, frames: 1, durationMs: 0 },
+        ];
+        bad = await importBackup(bakHost, buildBackup({ ...badHeaderBase, items: dupItems }, [dupPng, dupPng]), 'Dup.gifdeck-backup', 'duplicate backup');
+        eq(bad.ok, false, 'duplicate media in a backup is rejected');
+        check(/same file more than once/i.test(bad.message || ''), 'duplicate error explains the problem');
+        from = bakHost.log.length;
+        bakHost.sendToPlugin({ type: 'backupImportStart', transferId: 'too-big-bak', name: 'Huge.gifdeck-backup', size: 300 * 1024 * 1024 });
+        mErr = await bakHost.waitFor(
+          (m) => m.event === 'sendToPropertyInspector' && m.payload && m.payload.type === 'error',
+          'oversize backup import error', from, 3000
+        );
+        check(/256 MB/.test(mErr.payload.message), 'oversize backup error mentions 256 MB');
+        from = bakHost.log.length;
+        bakHost.sendToPlugin({ type: 'getStatus' });
+        status = await bakHost.waitForStatus((s) => s.backupBusy === false, 'status after bad backups', from, 5000);
+        eq(status.screensaver.items.length, 3, 'bad backups leave the restored playlist');
+        eq(status.screensaver.items[0].id, gifItemId, 'bad backups leave playlist order');
+        eq(status.gif.name, 'Main Keep.gif', 'bad backups leave the main GIF');
+        eq(fs.readdirSync(bakDir).filter((n) => n.startsWith('backup-import-')).length, 0, 'bad backups leave no temporary files');
+        eq(bakHost.piRoutingErrors.length, 0, 'no PI routing errors in backup host');
+        bakHost.closePi('pi-backup');
+      } finally {
+        await stopChild(bakChild);
+        await bakHost.stop();
       }
     });
 

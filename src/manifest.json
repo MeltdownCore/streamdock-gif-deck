@@ -7,7 +7,7 @@
   "Category": "GIF Deck",
   "Icon": "static/plugin-icon.png",
   "CategoryIcon": "static/category-icon.png",
-  "Version": "1.6.0",
+  "Version": "1.7.0",
   "URL": "https://github.com/MeltdownCore/streamdock-gif-deck",
   "CodePathWin": "plugin/index.js",
   "CodePathMac": "plugin/index.js",
