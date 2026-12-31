@@ -27,7 +27,7 @@ const { detectMediaFormat, inspectImage, buildStillFrames } = require('./image-e
 const { PNG } = require('pngjs');
 const { encodePngRgb } = require('./png');
 
-const VERSION = '1.7.0';
+const VERSION = '1.8.0';
 const STATE_VERSION = 7;
 const SUPPORTED_STATE_VERSIONS = Object.freeze([1, 2, 3, 4, 5, 6, 7]);
 const TILE_UUID = 'com.freebuff.streamdock.gifdeck.tile';
@@ -88,6 +88,7 @@ const STATIC_DIR = path.join(PLUGIN_ROOT, 'static');
 const DEMO_FILE = path.join(STATIC_DIR, 'demo.gif');
 const SPLASH_DIR = path.join(STATIC_DIR, 'tiles');
 const FALLBACK_TILE = path.join(STATIC_DIR, 'tile.png');
+const PLUGIN_ICON_FILE = path.join(STATIC_DIR, 'key-icon.png');
 
 // ---------------------------------------------------------------------------
 // Logging
@@ -392,6 +393,8 @@ const piRequestContexts = new Set();
 let piAppearSeen = false;
 const splashUrls = new Map();
 const blackTileUrls = new Map();
+let pluginIconUrl = null;
+let pluginIconLoadLogged = false;
 
 // ---------------------------------------------------------------------------
 // Device layout and coverage
@@ -655,9 +658,70 @@ function blackImageUrl(tileSize) {
   return url;
 }
 
+function loadPluginIconUrl() {
+  if (pluginIconUrl !== null) return pluginIconUrl;
+  let url = '';
+  try {
+    url = 'data:image/png;base64,' + fs.readFileSync(PLUGIN_ICON_FILE).toString('base64');
+  } catch (err) {
+    if (!pluginIconLoadLogged) {
+      pluginIconLoadLogged = true;
+      log('Could not read the plugin key icon:', err.message);
+    }
+  }
+  pluginIconUrl = url;
+  return url;
+}
+
+// A partial deck has at least one required Full Deck GIF key. Those keys show
+// the plugin icon instead of a cut piece of a GIF; a full 15-key deck shows
+// the main GIF. In the screensaver, the trigger keys keep the icon while the
+// bundled profile is requested and until it appears. The screensaver profile
+// keys, and the fallback key when that profile is not installed, always show
+// the user's own media and never the plugin icon.
+function isRecoverySaverKey(inst) {
+  return sceneRecovery === 'pending' && !!inst && inst.isKeypad && recoverySaverContexts.has(inst.context);
+}
+
+function showsTriggerIcon(inst) {
+  if (!inst || !inst.isKeypad) return false;
+  if (isRecoverySaverKey(inst)) return false;
+  if (hasFullOwnCoverage()) return false;
+  if (!screensaverActive) return true;
+  if (takeoverState === 'pending') return takeoverOldContexts.has(inst.context);
+  if (takeoverState === 'off') return !recoveryPreventsTakeover();
+  return false;
+}
+
+function hasTriggerIconInstances() {
+  for (const inst of instances.values()) {
+    if (showsTriggerIcon(inst)) return true;
+  }
+  return false;
+}
+
 function sendSplash(inst) {
   if (!inst || !inst.isKeypad) return;
   if (displayOff) {
+    sendImage(inst.context, blackImageUrl(inst.tileSize));
+    return;
+  }
+  // Keys of the screensaver profile that is still on the deck during startup
+  // recovery keep their existing image; never paint the icon or a placeholder
+  // into the screensaver scene.
+  if (isRecoverySaverKey(inst)) return;
+  if (showsTriggerIcon(inst)) {
+    const icon = loadPluginIconUrl();
+    if (icon) {
+      sendImage(inst.context, icon);
+      return;
+    }
+    const fallback = loadSplashUrl(inst);
+    if (fallback) sendImage(inst.context, fallback);
+    return;
+  }
+  if (screensaverActive) {
+    // The screensaver profile shows only user media; never demo artwork.
     sendImage(inst.context, blackImageUrl(inst.tileSize));
     return;
   }
@@ -666,13 +730,22 @@ function sendSplash(inst) {
 }
 
 function paintContext(inst, frameIdx) {
-  if (!inst || !inst.isKeypad || !frameSet) return false;
-  const panel = frameSet.panel;
-  if (inst.col < 0 || inst.col >= panel.cols || inst.row < 0 || inst.row >= panel.rows) return false;
+  if (!inst || !inst.isKeypad) return false;
   if (displayOff) {
     sendImage(inst.context, blackImageUrl(inst.tileSize));
     return true;
   }
+  if (isRecoverySaverKey(inst)) return false;
+  if (showsTriggerIcon(inst)) {
+    sendSplash(inst);
+    return true;
+  }
+  if (!frameSet) return false;
+  // While the screensaver is still preparing its first item, do not paint
+  // the old main GIF (or demo artwork) on the screensaver profile keys.
+  if (screensaverActive && (!activeMeta || !activeMeta.saver)) return false;
+  const panel = frameSet.panel;
+  if (inst.col < 0 || inst.col >= panel.cols || inst.row < 0 || inst.row >= panel.rows) return false;
   if (inst.tileSize !== panel.tileSize) return false;
   if (fadeActive && fadeTiles && fadeTiles.length) {
     const fading = fadeTiles[inst.row * panel.cols + inst.col];
@@ -703,6 +776,7 @@ function hasPlayableInstances() {
   const panel = frameSet.panel;
   for (const inst of instances.values()) {
     if (!inst.isKeypad) continue;
+    if (showsTriggerIcon(inst) || isRecoverySaverKey(inst)) continue;
     if (inst.tileSize === panel.tileSize && inst.col < panel.cols && inst.row < panel.rows) return true;
   }
   return false;
@@ -745,7 +819,13 @@ function startPlayback(paint, opts) {
     if (paint !== false && frameSet && phase === 'ready') paintAll(currentFrameIndex);
     return;
   }
-  if (!frameSet || phase !== 'ready' || runtimePaused || !hasPlayableInstances()) return;
+  if (!frameSet || phase !== 'ready' || runtimePaused) return;
+  if (!hasPlayableInstances()) {
+    // Only the plugin-icon trigger keys are visible: paint the icon once and
+    // do not run a frame timer for media that no key displays.
+    if (paint !== false && hasTriggerIconInstances()) paintAll(currentFrameIndex);
+    return;
+  }
   if (paint !== false) paintAll(currentFrameIndex, opts);
   if (frameSet.frames.length <= 1) return;
   frameDueAt = Date.now() + frameSet.frames[currentFrameIndex].delayMs;
@@ -1350,6 +1430,7 @@ function requestDeckTakeover() {
     takeoverState = 'unavailable';
     clearRecoveryMarker('profile switch was not applied');
     log(`Screensaver profile was not applied (${SCREENSAVER_PROFILE_NAME}); the saver covers GIF Deck keys only`);
+    resumeMediaAfterTakeoverChange();
     broadcastStatus();
   }, takeoverTimeoutMs());
   log(`Screensaver profile switch requested (${SCREENSAVER_PROFILE_NAME}) for ${devices.join(', ')}`);
@@ -1358,14 +1439,26 @@ function requestDeckTakeover() {
 
 // Wait for a burst of willAppear events to settle before deciding whether a
 // profile switch is needed. A 15-key profile already on screen is not switched.
+function resumeMediaAfterTakeoverChange() {
+  if (!screensaverActive || displayOff || !frameSet || phase !== 'ready') return;
+  if (!hasPlayableInstances()) return;
+  startPlayback(true);
+  if (!saverTimer) scheduleSaverTick();
+}
+
 function scheduleTakeoverCheck() {
   if (recoveryPreventsTakeover()) return;
   if (!screensaverActive || takeoverState !== 'off') return;
+  if (hasFullOwnCoverage()) return;
   clearTakeoverKick();
   takeoverKickTimer = setTimeout(() => {
     takeoverKickTimer = null;
     if (!screensaverActive || takeoverState !== 'off') return;
-    requestDeckTakeover();
+    // Wait for the first screensaver item so the profile appears with the
+    // user's picture, not with a black or placeholder key.
+    if (phase !== 'ready') return;
+    if (hasFullOwnCoverage()) return;
+    if (!requestDeckTakeover()) resumeMediaAfterTakeoverChange();
   }, TAKEOVER_KICK_MS);
 }
 
@@ -3502,6 +3595,11 @@ function syncDeck(newInstance) {
   }
   if (newInstance) {
     paintOrSplash(newInstance);
+    if (!screensaverActive && hasPlayableInstances()) {
+      // The 15th key completed a full deck: replace the partial-deck plugin
+      // icons on the earlier keys with the picture (still images have no tick).
+      paintAll(currentFrameIndex);
+    }
   }
   if (screensaverActive) registerSaverDevicesForActive();
   if (hasPlayableInstances()) {
@@ -3511,6 +3609,10 @@ function syncDeck(newInstance) {
   } else {
     stopTimer();
     stopSaverTimer();
+    // A full deck that drops to a partial deck returns to the plugin icon.
+    if (!newInstance && phase === 'ready' && !displayOff && hasTriggerIconInstances()) {
+      paintAll(currentFrameIndex);
+    }
   }
 }
 

@@ -5444,7 +5444,7 @@ var {
 var { detectMediaFormat, inspectImage, buildStillFrames } = require_image_engine();
 var { PNG } = require_png2();
 var { encodePngRgb } = require_png();
-var VERSION = "1.7.0";
+var VERSION = "1.8.0";
 var STATE_VERSION = 7;
 var SUPPORTED_STATE_VERSIONS = Object.freeze([1, 2, 3, 4, 5, 6, 7]);
 var TILE_UUID = "com.freebuff.streamdock.gifdeck.tile";
@@ -5504,6 +5504,7 @@ var STATIC_DIR = path.join(PLUGIN_ROOT, "static");
 var DEMO_FILE = path.join(STATIC_DIR, "demo.gif");
 var SPLASH_DIR = path.join(STATIC_DIR, "tiles");
 var FALLBACK_TILE = path.join(STATIC_DIR, "tile.png");
+var PLUGIN_ICON_FILE = path.join(STATIC_DIR, "key-icon.png");
 function initLog() {
   try {
     fs.mkdirSync(LOG_DIR, { recursive: true });
@@ -5786,6 +5787,8 @@ var piRequestContexts = new Set;
 var piAppearSeen = false;
 var splashUrls = new Map;
 var blackTileUrls = new Map;
+var pluginIconUrl = null;
+var pluginIconLoadLogged = false;
 function registerDevice(id, info) {
   if (!id || !info || typeof info !== "object")
     return;
@@ -6052,10 +6055,67 @@ function blackImageUrl(tileSize) {
   blackTileUrls.set(size, url);
   return url;
 }
+function loadPluginIconUrl() {
+  if (pluginIconUrl !== null)
+    return pluginIconUrl;
+  let url = "";
+  try {
+    url = "data:image/png;base64," + fs.readFileSync(PLUGIN_ICON_FILE).toString("base64");
+  } catch (err) {
+    if (!pluginIconLoadLogged) {
+      pluginIconLoadLogged = true;
+      log("Could not read the plugin key icon:", err.message);
+    }
+  }
+  pluginIconUrl = url;
+  return url;
+}
+function isRecoverySaverKey(inst) {
+  return sceneRecovery === "pending" && !!inst && inst.isKeypad && recoverySaverContexts.has(inst.context);
+}
+function showsTriggerIcon(inst) {
+  if (!inst || !inst.isKeypad)
+    return false;
+  if (isRecoverySaverKey(inst))
+    return false;
+  if (hasFullOwnCoverage())
+    return false;
+  if (!screensaverActive)
+    return true;
+  if (takeoverState === "pending")
+    return takeoverOldContexts.has(inst.context);
+  if (takeoverState === "off")
+    return !recoveryPreventsTakeover();
+  return false;
+}
+function hasTriggerIconInstances() {
+  for (const inst of instances.values()) {
+    if (showsTriggerIcon(inst))
+      return true;
+  }
+  return false;
+}
 function sendSplash(inst) {
   if (!inst || !inst.isKeypad)
     return;
   if (displayOff) {
+    sendImage(inst.context, blackImageUrl(inst.tileSize));
+    return;
+  }
+  if (isRecoverySaverKey(inst))
+    return;
+  if (showsTriggerIcon(inst)) {
+    const icon = loadPluginIconUrl();
+    if (icon) {
+      sendImage(inst.context, icon);
+      return;
+    }
+    const fallback = loadSplashUrl(inst);
+    if (fallback)
+      sendImage(inst.context, fallback);
+    return;
+  }
+  if (screensaverActive) {
     sendImage(inst.context, blackImageUrl(inst.tileSize));
     return;
   }
@@ -6064,15 +6124,25 @@ function sendSplash(inst) {
     sendImage(inst.context, url);
 }
 function paintContext(inst, frameIdx) {
-  if (!inst || !inst.isKeypad || !frameSet)
-    return false;
-  const panel = frameSet.panel;
-  if (inst.col < 0 || inst.col >= panel.cols || inst.row < 0 || inst.row >= panel.rows)
+  if (!inst || !inst.isKeypad)
     return false;
   if (displayOff) {
     sendImage(inst.context, blackImageUrl(inst.tileSize));
     return true;
   }
+  if (isRecoverySaverKey(inst))
+    return false;
+  if (showsTriggerIcon(inst)) {
+    sendSplash(inst);
+    return true;
+  }
+  if (!frameSet)
+    return false;
+  if (screensaverActive && (!activeMeta || !activeMeta.saver))
+    return false;
+  const panel = frameSet.panel;
+  if (inst.col < 0 || inst.col >= panel.cols || inst.row < 0 || inst.row >= panel.rows)
+    return false;
   if (inst.tileSize !== panel.tileSize)
     return false;
   if (fadeActive && fadeTiles && fadeTiles.length) {
@@ -6107,6 +6177,8 @@ function hasPlayableInstances() {
   const panel = frameSet.panel;
   for (const inst of instances.values()) {
     if (!inst.isKeypad)
+      continue;
+    if (showsTriggerIcon(inst) || isRecoverySaverKey(inst))
       continue;
     if (inst.tileSize === panel.tileSize && inst.col < panel.cols && inst.row < panel.rows)
       return true;
@@ -6150,8 +6222,13 @@ function startPlayback(paint, opts) {
       paintAll(currentFrameIndex);
     return;
   }
-  if (!frameSet || phase !== "ready" || runtimePaused || !hasPlayableInstances())
+  if (!frameSet || phase !== "ready" || runtimePaused)
     return;
+  if (!hasPlayableInstances()) {
+    if (paint !== false && hasTriggerIconInstances())
+      paintAll(currentFrameIndex);
+    return;
+  }
   if (paint !== false)
     paintAll(currentFrameIndex, opts);
   if (frameSet.frames.length <= 1)
@@ -6783,22 +6860,39 @@ function requestDeckTakeover() {
     takeoverState = "unavailable";
     clearRecoveryMarker("profile switch was not applied");
     log(`Screensaver profile was not applied (${SCREENSAVER_PROFILE_NAME}); the saver covers GIF Deck keys only`);
+    resumeMediaAfterTakeoverChange();
     broadcastStatus();
   }, takeoverTimeoutMs());
   log(`Screensaver profile switch requested (${SCREENSAVER_PROFILE_NAME}) for ${devices.join(", ")}`);
   return true;
+}
+function resumeMediaAfterTakeoverChange() {
+  if (!screensaverActive || displayOff || !frameSet || phase !== "ready")
+    return;
+  if (!hasPlayableInstances())
+    return;
+  startPlayback(true);
+  if (!saverTimer)
+    scheduleSaverTick();
 }
 function scheduleTakeoverCheck() {
   if (recoveryPreventsTakeover())
     return;
   if (!screensaverActive || takeoverState !== "off")
     return;
+  if (hasFullOwnCoverage())
+    return;
   clearTakeoverKick();
   takeoverKickTimer = setTimeout(() => {
     takeoverKickTimer = null;
     if (!screensaverActive || takeoverState !== "off")
       return;
-    requestDeckTakeover();
+    if (phase !== "ready")
+      return;
+    if (hasFullOwnCoverage())
+      return;
+    if (!requestDeckTakeover())
+      resumeMediaAfterTakeoverChange();
   }, TAKEOVER_KICK_MS);
 }
 function markDeckTakeoverActive(reason) {
@@ -8994,6 +9088,9 @@ function syncDeck(newInstance) {
   }
   if (newInstance) {
     paintOrSplash(newInstance);
+    if (!screensaverActive && hasPlayableInstances()) {
+      paintAll(currentFrameIndex);
+    }
   }
   if (screensaverActive)
     registerSaverDevicesForActive();
@@ -9007,6 +9104,9 @@ function syncDeck(newInstance) {
   } else {
     stopTimer();
     stopSaverTimer();
+    if (!newInstance && phase === "ready" && !displayOff && hasTriggerIconInstances()) {
+      paintAll(currentFrameIndex);
+    }
   }
 }
 function onWillAppear(msg) {

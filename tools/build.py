@@ -72,7 +72,7 @@ def find_bun():
 def ensure_assets(refresh=False):
     ASSETS.mkdir(exist_ok=True)
     needed = [
-        ASSETS / "plugin-icon.png", ASSETS / "category-icon.png",
+        ASSETS / "plugin-icon.png", ASSETS / "category-icon.png", ASSETS / "key-icon.png",
         ASSETS / "action-icon.png", ASSETS / "tile.png", ASSETS / "demo.gif",
     ] + [ASSETS / "tiles" / f"tile-{c}-{r}.png" for r in range(3) for c in range(5)]
     missing = [p for p in needed if not p.exists()]
@@ -162,7 +162,7 @@ def copy_plugin_files():
 
     static_out = PLUGIN_OUT / "static"
     static_out.mkdir()
-    for name in ("plugin-icon.png", "category-icon.png", "action-icon.png", "tile.png", "demo.gif"):
+    for name in ("plugin-icon.png", "category-icon.png", "key-icon.png", "action-icon.png", "tile.png", "demo.gif"):
         shutil.copyfile(ASSETS / name, static_out / name)
     shutil.copytree(ASSETS / "tiles", static_out / "tiles")
 
@@ -273,6 +273,8 @@ def validate():
     check((PLUGIN_OUT / action.get("PropertyInspectorPath", "")).exists(), "missing property inspector")
     check((PLUGIN_OUT / action["Icon"]).exists(), "missing action icon")
     check((PLUGIN_OUT / action["States"][0]["Image"]).exists(), "missing state image")
+    check(action["States"][0]["Image"] == "static/key-icon.png", "action default image must be the 144px key icon")
+    check((PLUGIN_OUT / "static" / "key-icon.png").exists(), "missing 144px key icon")
     bundle_text = (PLUGIN_OUT / "plugin" / "index.js").read_text(encoding="utf-8", errors="replace")
     for leak in {str(ROOT), str(SRC), ROOT.as_posix(), SRC.as_posix()}:
         check(leak not in bundle_text, f"bundle contains the build machine path: {leak}")

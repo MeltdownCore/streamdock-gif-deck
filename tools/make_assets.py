@@ -250,6 +250,7 @@ def make_plugin_icon():
     out = out.resize((256, 256), Image.Resampling.LANCZOS)
     out.save(ASSETS / "plugin-icon.png", optimize=True)
     shutil.copyfile(ASSETS / "plugin-icon.png", ASSETS / "category-icon.png")
+    out.resize((144, 144), Image.Resampling.LANCZOS).save(ASSETS / "key-icon.png", optimize=True)
 
 
 def make_action_icon():

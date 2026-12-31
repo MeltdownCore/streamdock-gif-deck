@@ -33,6 +33,8 @@ const PI_ACTION_REOPEN = 'pi-action-reopen';
 const CHUNK_SIZE = 48 * 1024;
 const SAVER_TEST_MS = 1500;
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const PLUGIN_ICON_URL = 'data:image/png;base64,' + fs.readFileSync(path.join(BUILT_PLUGIN, 'static', 'key-icon.png')).toString('base64');
+const isIconImage = (m) => m.event === 'setImage' && m.payload && m.payload.image === PLUGIN_ICON_URL;
 
 let checkCount = 0;
 let stepCount = 0;
@@ -838,7 +840,7 @@ async function testPiClientErrors() {
     initElements(); bindControls();
     const oneItem = [{ id: 'a', name: 'One.png', kind: 'image', format: 'png', width: 96, height: 64, frames: 1, durationMs: 0 }];
     const base = {
-      phase: 'ready', version: '1.7.0', paused: false, canPause: true, error: '', note: '', uploadBusy: false, backupBusy: false,
+      phase: 'ready', version: '1.8.0', paused: false, canPause: true, error: '', note: '', uploadBusy: false, backupBusy: false,
       coverage: { cols: 5, rows: 3, total: 15, used: 15, keys: [], missing: [] },
       gif: { name: 'Demo animation', demo: true, kind: 'gif', width: 400, height: 224, frames: 48, durationMs: 3200, bytes: 0 },
       options: { speed: 1, fit: 'fill', gaps: true },
@@ -1100,6 +1102,11 @@ async function testPiClientErrors() {
   eq(result.failKind, 'error', 'restore failure is shown as an error');
   eq(result.failCancel, true, 'PI cancels the transfer after a restore error');
   eq(result.localBackupAfterFail, null, 'PI clears the backup lock after a failed restore');
+  const piHtml = fs.readFileSync(path.join(BUILT_PLUGIN, 'propertyInspector', 'index.html'), 'utf8');
+  check(/backlight stays on/.test(piHtml), 'PI says the CN001 backlight stays on');
+  check(/Automatic screen off for the CN001/.test(piHtml), 'PI points to Stream Controller Automatic screen off for the backlight');
+  const builtManifest = JSON.parse(fs.readFileSync(path.join(BUILT_PLUGIN, 'manifest.json'), 'utf8'));
+  eq(builtManifest.Actions[0].States[0].Image, 'static/key-icon.png', 'action default image is the 144px key icon');
 }
 
 // ---------------------------------------------------------------------------
@@ -1213,7 +1220,7 @@ function spawnPlugin({ pluginDir, dataDir, tmpRoot, host, saverMs, idleMs, takeo
     '-registerEvent', 'registerPlugin',
     '-info', JSON.stringify({
       application: { platform: 'windows', version: '3.10.206.1103', language: 'en' },
-      plugin: { uuid: PLUGIN_UUID, version: '1.7.0' },
+      plugin: { uuid: PLUGIN_UUID, version: '1.8.0' },
       devices: [
         { id: 'CN001V3Device', name: 'CN001V3Device', size: { columns: 5, rows: 3 }, type: 2 },
       ],
@@ -1362,7 +1369,7 @@ function primeSaverScene(host) {
 
 function findFullFrameBatch(host, from, tag) {
   const seq = KEY_ORDER.map(([col, row]) => `${tag}-key-${col}-${row}`);
-  const keyImages = host.log.slice(from).filter((m) => m.event === 'setImage' && isKeyContext(m.context));
+  const keyImages = host.log.slice(from).filter((m) => m.event === 'setImage' && isKeyContext(m.context) && m.payload.image !== PLUGIN_ICON_URL);
   for (let i = 0; i + 15 <= keyImages.length; i++) {
     let ok = true;
     for (let j = 0; j < 15; j++) {
@@ -1438,7 +1445,7 @@ async function main() {
         'ready demo status', 0, 30000
       );
       checkPiRouting(host, PI_ACTION_RUN1, appearFrom, 'initial panel');
-      eq(status.version, '1.7.0', 'status version');
+      eq(status.version, '1.8.0', 'status version');
       eq(status.gif.kind, 'gif', 'demo status kind');
       eq(status.gif.format, 'gif', 'demo status format');
       eq(status.main.name, 'Demo animation', 'main name');
@@ -2503,7 +2510,7 @@ async function main() {
             (s) => s.phase === 'ready' && s.gif && s.gif.name === 'Legacy Clip.gif' && s.options.fit === 'fit' && s.options.gaps === false && s.options.speed === 1.5,
             'legacy GIF restored', appearFrom, 10000
           );
-          eq(status.version, '1.7.0', 'legacy status version');
+          eq(status.version, '1.8.0', 'legacy status version');
           eq(status.gif.demo, false, 'legacy GIF kept');
           eq(status.gif.frames, 12, 'legacy GIF frames');
           eq(status.gif.durationMs, 12 * Math.max(33, Math.round(100 / 1.5)), 'legacy speed applied');
@@ -2613,6 +2620,83 @@ async function main() {
       }
     });
 
+    await step('Partial deck: Full Deck GIF keys show the plugin icon until all 15 keys are filled', async () => {
+      const dropDir = path.join(tmpRoot, 'dropData');
+      fs.mkdirSync(path.join(dropDir, 'media'), { recursive: true });
+      fs.mkdirSync(path.join(dropDir, 'gifs'), { recursive: true });
+      const dropHost = new MockHost();
+      await dropHost.start();
+      let dropChild = null;
+      try {
+        const startFrom = dropHost.log.length;
+        dropChild = spawnPlugin({ pluginDir, dataDir: dropDir, tmpRoot, host: dropHost, saverMs: 5000, idleMs: 3600000 });
+        await dropHost.waitFor((m) => m.event === 'registerPlugin' && m.uuid === PLUGIN_UUID, 'registerPlugin drop host', startFrom, 8000);
+        await dropHost.waitFor((m) => m.event === 'getGlobalSettings', 'getGlobalSettings drop host', startFrom, 3000);
+        dropHost.sendGlobalSettings({});
+        const piFrom = dropHost.log.length;
+        dropHost.openPi('pi-drop-1');
+        dropHost.sendToPlugin({ type: 'getStatus' });
+        await dropHost.waitForStatus((s) => s.phase === 'ready' && s.coverage.used === 0, 'drop host ready', piFrom, 30000);
+        const ctx = (col, row) => `dropdeck-key-${col}-${row}`;
+
+        // One to fourteen keys: each shows the plugin icon, not a GIF slice.
+        let from = dropHost.log.length;
+        for (let row = 0; row < 3; row++) {
+          for (let col = 0; col < 5; col++) {
+            sendUserKeyAppear(dropHost, ctx(col, row), col, row);
+            const used = row * 5 + col + 1;
+            await dropHost.waitForStatus((s) => s.phase === 'ready' && s.coverage.used === used, `partial coverage ${used}`, from, 5000);
+          }
+        }
+        // The 15th key completes the deck: all keys switch from icons to GIF tiles.
+        const fullBatch = await waitUntil(() => findFullFrameBatch(dropHost, from, 'dropdeck'), 8000, 'full deck tiles after the 15th key');
+        check(fullBatch.every((m) => m.payload.image !== PLUGIN_ICON_URL), 'a full 15-key deck shows GIF tiles');
+        for (let row = 0; row < 3; row++) {
+          for (let col = 0; col < 5; col++) {
+            const sent = dropHost.log.slice(from).filter((m) => m.event === 'setImage' && m.context === ctx(col, row));
+            if (col === 4 && row === 2) {
+              check(sent.length >= 1 && sent.every((m) => m.payload.image !== PLUGIN_ICON_URL),
+                'the 15th key goes straight to the GIF tile');
+            } else {
+              check(sent.length >= 2 && sent[0].payload.image === PLUGIN_ICON_URL,
+                `key ${col},${row} showed the plugin icon while the deck was partial`);
+              check(sent[sent.length - 1].payload.image !== PLUGIN_ICON_URL,
+                `key ${col},${row} shows the GIF after all 15 keys are filled`);
+            }
+          }
+        }
+
+        // Remove the last key: the remaining 14 keys go back to the plugin icon.
+        const removeFrom = dropHost.log.length;
+        dropHost.send({ event: 'willDisappear', action: TILE_UUID, context: ctx(4, 2), device: 'CN001V3Device', payload: {} });
+        await dropHost.waitForStatus((s) => s.coverage.used === 14, 'coverage drops to 14 keys', removeFrom, 5000);
+        await waitUntil(() => {
+          const shown = dropHost.log.slice(removeFrom).filter((m) => m.event === 'setImage' &&
+            typeof m.context === 'string' && m.context.startsWith('dropdeck-key-') && m.payload.image === PLUGIN_ICON_URL);
+          return new Set(shown.map((m) => m.context)).size === 14;
+        }, 5000, '14 remaining keys show the plugin icon');
+        const afterDrop = dropHost.log.slice(removeFrom).filter((m) => m.event === 'setImage' &&
+          typeof m.context === 'string' && m.context.startsWith('dropdeck-key-'));
+        check(afterDrop.length >= 14 && afterDrop.every((m) => m.payload.image === PLUGIN_ICON_URL),
+          'a partial deck shows only the plugin icon on its remaining GIF Deck keys');
+        eq(dropHost.log.slice(removeFrom).filter((m) => m.event === 'setImage' && m.context === ctx(4, 2)).length, 0,
+          'the removed key gets no image');
+
+        // Add the key again: the full deck returns to GIF tiles.
+        const addFrom = dropHost.log.length;
+        sendUserKeyAppear(dropHost, ctx(4, 2), 4, 2);
+        await dropHost.waitForStatus((s) => s.phase === 'ready' && s.coverage.used === 15, 'coverage returns to 15 keys', addFrom, 5000);
+        const againBatch = await waitUntil(() => findFullFrameBatch(dropHost, addFrom, 'dropdeck'), 8000, 'full deck tiles after the key returns');
+        check(againBatch.every((m) => m.payload.image !== PLUGIN_ICON_URL), 'the full deck shows GIF tiles again');
+        eq(dropHost.piRoutingErrors.length, 0, 'no PI routing errors in the partial-deck host');
+        eq(dropHost.protocolError, null, 'no protocol errors in the partial-deck host');
+        dropHost.closePi('pi-drop-1');
+      } finally {
+        await stopChild(dropChild);
+        await dropHost.stop();
+      }
+    });
+
     await step('One key: the screensaver profile takes over all 15 keys, and double-click restores the user profile', async () => {
       const bgDir = path.join(tmpRoot, 'bgData');
       fs.mkdirSync(path.join(bgDir, 'media'), { recursive: true });
@@ -2656,6 +2740,15 @@ async function main() {
         eq(status.coverage.used, 1, 'only one GIF Deck key is in the user profile');
         eq(status.screensaver.profileTakeover, 'off', 'no profile takeover before the screensaver starts');
         eq(status.screensaver.fullDeckProfile, false, 'full-deck profile flag is off before start');
+        await waitUntil(
+          () => bgHost.log.slice(appearFrom).some((m) => isIconImage(m) && m.context === keyCtx),
+          5000, 'the single trigger key shows the plugin icon'
+        );
+        const introImages = bgHost.log.slice(appearFrom).filter((m) => m.event === 'setImage' && m.context === keyCtx);
+        check(introImages.length >= 1 && introImages.every((m) => m.payload.image === PLUGIN_ICON_URL),
+          'the single trigger key shows only the plugin icon before the screensaver starts');
+        const introIcon = decodeDataUrlPng(PLUGIN_ICON_URL);
+        check(introIcon.width === 144 && introIcon.height === 144, 'the trigger key icon is the 144x144 plugin key icon');
 
         // The user is on page 2 of their own scene (page index 1).
         bgHost.userPage = 1;
@@ -2680,6 +2773,9 @@ async function main() {
         eq(bgHost.savedState && bgHost.savedState.page, 1, 'mock host records the current page before the switch');
         eq(status.screensaver.idleArmed, false, 'idle timer stops during the screensaver');
         eq(status.screensaver.fullDeckProfile, true, 'full-deck profile is active');
+        const userImagesDuringStart = bgHost.log.slice(from).filter((m) => m.event === 'setImage' && m.context === keyCtx);
+        check(userImagesDuringStart.length >= 1 && userImagesDuringStart.every((m) => m.payload.image === PLUGIN_ICON_URL),
+          'the trigger key keeps the plugin icon while the screensaver loads and switches');
         check(
           bgHost.sentLog.some((m) => m.event === 'willDisappear' && m.context === keyCtx),
           'the user key leaves the deck while the screensaver profile is shown'
@@ -2699,6 +2795,7 @@ async function main() {
           'mock host keeps the screensaver key registration');
         const firstBatch = await waitUntil(() => findFullFrameBatch(bgHost, from, 'saverdeck'), 8000, 'full-deck screensaver tiles');
         check(firstBatch.every((m) => decodeDataUrlPng(m.payload.image).width === 144), 'screensaver tiles are 144x144');
+        check(firstBatch.every((m) => m.payload.image !== PLUGIN_ICON_URL), 'screensaver profile keys show the user image, not the plugin icon');
         eq(new Set(firstBatch.map((m) => m.payload.image)).size, 15, 'screensaver paints 15 distinct tiles');
         await waitUntil(
           () => new Set(bgHost.log.slice(from).filter((m) => m.event === 'setImage' && m.context.startsWith('saverdeck-')).map((m) => m.payload.image)).size >= 2,
@@ -2743,7 +2840,9 @@ async function main() {
           6000, 'main GIF repaints the user key after restore'
         );
         const restoredTile = bgHost.log.slice(pressFrom).filter((m) => m.event === 'setImage' && m.context === keyCtx).pop();
-        eq(decodeDataUrlPng(restoredTile.payload.image).width, 144, 'restored user tile is 144x144');
+        check(restoredTile.payload.image === PLUGIN_ICON_URL, 'restored user key shows the plugin icon, not a GIF slice');
+        const restoredIcon = decodeDataUrlPng(restoredTile.payload.image);
+        check(restoredIcon.width === 144 && restoredIcon.height === 144, 'restored user key shows the 144x144 plugin key icon');
         eq(JSON.parse(fs.readFileSync(path.join(bgDir, 'state.json'), 'utf8')).saver.running, false, 'stop saves running=false');
         check(status.screensaver.idleArmed === true && status.screensaver.idleRemainingMs > 0, 'idle timer arms again after stop');
 
@@ -2787,8 +2886,13 @@ async function main() {
         );
         check(bgHost.log.slice(from).some((m) => m.event === 'switchToProfile' && m.payload && m.payload.profile === '' && m.payload.page === undefined), 'deck-start stop sends a plain restore for the saved scene and page');
         eq(bgHost.restoredState && bgHost.restoredState.page, 2, 'mock host restores the recorded page after a deck start');
-        await waitUntil(() => bgHost.log.slice(from).some((m) => m.event === 'setImage' && m.context === keyCtx), 6000, 'main GIF repaints after deck-start stop');
+        await waitUntil(() => bgHost.log.slice(from).some((m) => m.event === 'setImage' && m.context === keyCtx), 6000, 'trigger key repaints after deck-start stop');
+        const afterDeckStop = bgHost.log.slice(from).filter((m) => m.event === 'setImage' && m.context === keyCtx).pop();
+        check(afterDeckStop.payload.image === PLUGIN_ICON_URL, 'the user key returns to the plugin icon after a deck-start stop');
         eq(bgHost.sentLog.filter((m) => m.event === 'willAppear' && m.context === keyCtx).length, 3, 'the user key returns after the deck-start stop');
+        eq(bgHost.log.slice(startFrom).filter((m) => m.event === 'setImage' && typeof m.context === 'string' &&
+          m.context.startsWith('saverdeck-key-') && m.payload.image === PLUGIN_ICON_URL).length, 0,
+          'no screensaver profile key ever shows the plugin icon');
         eq(bgHost.log.slice(startFrom).filter((m) => m.event === 'setBackground' || m.event === 'stopBackground').length, 0, 'no background-layer messages in the whole one-key run');
         eq(bgHost.piRoutingErrors.length, 0, 'no PI routing errors in the single-key host');
         eq(bgHost.protocolError, null, 'no protocol errors in the single-key host');
@@ -2837,6 +2941,13 @@ async function main() {
           (s) => s.phase === 'ready' && s.coverage.used === 1 && s.screensaver.idleArmed === true,
           'single key ready without profile', from, 10000
         );
+        await waitUntil(
+          () => npHost.log.slice(from).some((m) => isIconImage(m) && m.context === keyCtx),
+          5000, 'fallback trigger key shows the plugin icon'
+        );
+        const npIntro = npHost.log.slice(from).filter((m) => m.event === 'setImage' && m.context === keyCtx);
+        check(npIntro.length >= 1 && npIntro.every((m) => m.payload.image === PLUGIN_ICON_URL),
+          'the fallback trigger key shows only the plugin icon before the screensaver starts');
 
         // Start from the panel: the host does not switch profiles, so the saver falls back to the user key.
         from = npHost.log.length;
@@ -2851,7 +2962,9 @@ async function main() {
         );
         eq(status.coverage.used, 1, 'the user key keeps the deck');
         eq(status.screensaver.fullDeckProfile, false, 'no full-deck profile is active');
-        await waitUntil(() => npHost.log.slice(from).some((m) => m.event === 'setImage' && m.context === keyCtx), 5000, 'fallback screensaver paints the user key');
+        const fallbackTile = await waitUntil(() => npHost.log.slice(from).find(
+          (m) => m.event === 'setImage' && m.context === keyCtx && m.payload.image !== PLUGIN_ICON_URL), 5000, 'fallback screensaver paints its image on the user key');
+        eq(decodeDataUrlPng(fallbackTile.payload.image).width, 144, 'fallback screensaver key shows a 144x144 user tile, not the plugin icon');
 
         // One click alone does not stop it; the press counter resets after the double-click window.
         let pressFrom = npHost.log.length;
@@ -2880,7 +2993,9 @@ async function main() {
         eq(status.screensaver.pressCount, 0, 'press count clears after fallback stop');
         eq(status.screensaver.running, false, 'fallback stop clears running');
         eq(JSON.parse(fs.readFileSync(path.join(npDir, 'state.json'), 'utf8')).saver.running, false, 'fallback stop saves running=false');
-        await waitUntil(() => npHost.log.slice(from).some((m) => m.event === 'setImage' && m.context === keyCtx), 5000, 'main GIF repaints the user key');
+        await waitUntil(() => npHost.log.slice(from).some((m) => m.event === 'setImage' && m.context === keyCtx), 5000, 'trigger key repaints after fallback stop');
+        const npRestored = npHost.log.slice(from).filter((m) => m.event === 'setImage' && m.context === keyCtx).pop();
+        check(npRestored.payload.image === PLUGIN_ICON_URL, 'the fallback trigger key returns to the plugin icon after stop');
 
         // The screensaver returns by itself after the configured idle time.
         const idleFrom = npHost.log.length;
@@ -2890,6 +3005,8 @@ async function main() {
         );
         check(npHost.log.slice(idleFrom).filter((m) => m.event === 'switchToProfile' && m.payload && m.payload.profile === 'GIF Deck Screensaver').length >= 1, 'idle start asks for the profile again');
         eq(status.coverage.used, 1, 'idle screensaver shows on the user key without the profile');
+        await waitUntil(() => npHost.log.slice(idleFrom).some(
+          (m) => m.event === 'setImage' && m.context === keyCtx && m.payload.image !== PLUGIN_ICON_URL), 5000, 'idle fallback saver paints a user image on the trigger key');
 
         // Panel Stop ends it and re-arms the idle timer.
         from = npHost.log.length;
@@ -4103,6 +4220,9 @@ async function main() {
             'startup recovery restore request', start2, 5000
           );
           eq(restoreReq.device, 'CN001V3Device', 'startup recovery restores the deck device');
+          const recoveryPaint = recHost2.log.slice(start2, restoreReq._index).filter(
+            (m) => m.event === 'setImage' && typeof m.context === 'string' && m.context.startsWith('saverdeck-key-'));
+          eq(recoveryPaint.length, 0, 'screensaver profile keys get no plugin icon or placeholder during startup recovery');
           await waitUntil(() => recHost2.restoredState && recHost2.restoredState.profile === 'user-scene' && recHost2.restoredState.page === 1,
             3000, 'host restored the saved user scene');
           await waitUntil(() => recHost2.sentLog.some((m) => m.event === 'willAppear' && m.context === keyCtx), 5000, 'user key returns after startup recovery');
@@ -4111,6 +4231,9 @@ async function main() {
             'saver resumes after recovery', start2, 20000
           );
           eq(status2.sceneRecovery, '', 'scene recovery finished');
+          eq(recHost2.log.slice(start2).filter((m) => isIconImage(m) && typeof m.context === 'string' &&
+            m.context.startsWith('saverdeck-key-')).length, 0,
+            'screensaver profile keys never get the plugin icon during recovery or the resumed saver');
           const switches = recHost2.log.slice(start2).filter((m) => m.event === 'switchToProfile');
           check(switches.filter((m) => m.payload && m.payload.profile === '').length >= 1, 'startup scene recovery requested a restore');
           check(switches.some((m) => m.payload && m.payload.profile === 'GIF Deck Screensaver'), 'saver resumes takeover after recovery');
@@ -4487,7 +4610,7 @@ async function main() {
         const header = JSON.parse(backupBuf.subarray(12, 12 + headerLen).toString('utf8'));
         eq(header.format, 'gifdeck-backup', 'backup header format');
         eq(header.version, 1, 'backup header version');
-        eq(header.appVersion, '1.7.0', 'backup header app version');
+        eq(header.appVersion, '1.8.0', 'backup header app version');
         eq(header.items.length, 3, 'backup header item count');
         eq(header.items[0].name, 'Loop Animation.gif', 'backup header keeps names');
         eq(header.items[0].intervalSec, 120, 'backup header keeps per-item time');
@@ -4579,7 +4702,7 @@ async function main() {
 
         // Bad backups are rejected and leave the restored playlist and main GIF alone.
         const badHeaderBase = {
-          format: 'gifdeck-backup', version: 1, createdAt: new Date().toISOString(), appVersion: '1.7.0',
+          format: 'gifdeck-backup', version: 1, createdAt: new Date().toISOString(), appVersion: '1.8.0',
           saver: { intervalSec: 60, autoStart: true, shuffle: false, idleMinutes: 2, screenOffMinutes: 15, fadeMs: 500, wakeFadeMs: 0 },
           items: [{ name: 'Blue Pattern.png', kind: 'image', format: 'png', size: pngFixture.length, width: 96, height: 64, frames: 1, durationMs: 0 }],
         };
@@ -4684,6 +4807,11 @@ async function main() {
         const lateRegs = lateHost.log.slice(from).filter((m) => m.event === 'registrationScreenSaverEvent');
         check(lateRegs.length >= 1 && lateRegs[lateRegs.length - 1].context.startsWith('saverdeck-key-'), 'late switch registers with the profile key context');
         await waitUntil(() => findFullFrameBatch(lateHost, from, 'saverdeck'), 8000, 'late-switch full-deck tiles');
+        check(lateHost.log.slice(from).some((m) => m.event === 'setImage' && m.context === keyCtx && m.payload.image !== PLUGIN_ICON_URL),
+          'fallback shows a user image on the trigger key before the late switch');
+        eq(lateHost.log.slice(from).filter((m) => m.event === 'setImage' && typeof m.context === 'string' &&
+          m.context.startsWith('saverdeck-key-') && m.payload.image === PLUGIN_ICON_URL).length, 0,
+          'late-switch screensaver keys never show the plugin icon');
 
         // Double-click: the first restore frame is dropped; the retry restores the user key.
         let pressFrom = lateHost.log.length;
@@ -4700,7 +4828,9 @@ async function main() {
         const restoreMsgs = lateHost.log.slice(pressFrom).filter((m) => m.event === 'switchToProfile' && m.payload && m.payload.profile === '');
         check(restoreMsgs.length >= 2, 'the lost restore is sent again');
         eq(lateHost.sentLog.filter((m) => m.event === 'willAppear' && m.context === keyCtx).length, 2, 'the user key returns after the restore retry');
-        await waitUntil(() => lateHost.log.slice(pressFrom).some((m) => m.event === 'setImage' && m.context === keyCtx), 6000, 'main GIF repaints after the restore retry');
+        await waitUntil(() => lateHost.log.slice(pressFrom).some((m) => m.event === 'setImage' && m.context === keyCtx), 6000, 'trigger key repaints after the restore retry');
+        const lateRestored = lateHost.log.slice(pressFrom).filter((m) => m.event === 'setImage' && m.context === keyCtx).pop();
+        check(lateRestored.payload.image === PLUGIN_ICON_URL, 'the restored late-switch trigger key shows the plugin icon');
         await sleep(900);
         eq(lateHost.log.slice(pressFrom).filter((m) => m.event === 'switchToProfile' && m.payload && m.payload.profile === '').length, 2, 'restore retries stop once the user key returns');
         eq(lateHost.piRoutingErrors.length, 0, 'no PI routing errors in the late-switch host');

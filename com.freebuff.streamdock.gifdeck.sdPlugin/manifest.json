@@ -3,11 +3,11 @@
   "UUID": "com.freebuff.streamdock.gifdeck",
   "Author": "Freebuff",
   "Name": "GIF Deck",
-  "Description": "Plays one animated GIF, or a looping full-deck screensaver playlist of GIFs, PNGs and JPGs, on a Soomfon Stream Controller (CN001). Add one Full Deck GIF key: when the idle time passes, the deck switches to the GIF Deck Screensaver scene on all 15 keys, and a double-click on any key returns to your previous scene and page. GIF changes fade out and in. After a set time the deck screen goes dark; tap any key to bring the screensaver back, with an optional fade-in.",
+  "Description": "Plays one animated GIF, or a looping full-deck screensaver playlist of GIFs, PNGs and JPGs, on a Soomfon Stream Controller (CN001). Add one Full Deck GIF key: a partial deck shows the plugin icon on its GIF Deck keys. When the idle time passes, the deck switches to the GIF Deck Screensaver scene on all 15 keys, which shows only your playlist images, and a double-click on any key returns to your previous scene and page. GIF changes fade out and in. After a set time the deck screen goes dark; tap any key to bring the screensaver back, with an optional fade-in.",
   "Category": "GIF Deck",
   "Icon": "static/plugin-icon.png",
   "CategoryIcon": "static/category-icon.png",
-  "Version": "1.7.0",
+  "Version": "1.8.0",
   "URL": "https://github.com/MeltdownCore/streamdock-gif-deck",
   "CodePathWin": "plugin/index.js",
   "CodePathMac": "plugin/index.js",
@@ -40,7 +40,7 @@
     {
       "UUID": "com.freebuff.streamdock.gifdeck.tile",
       "Name": "Full Deck GIF",
-      "Tooltip": "Shows one GIF, or a screensaver playlist of GIFs and images, across the deck. One key is enough: after the idle time the deck switches to the GIF Deck Screensaver scene on all 15 keys. Double-click any deck key to return to your previous scene and page. GIF changes fade out and in. While the screensaver runs, the screen can turn off after a set time; tap any key to bring it back, with an optional fade-in.",
+      "Tooltip": "Shows one GIF, or a screensaver playlist of GIFs and images, across the deck. One key is enough: a partial deck shows the plugin icon on its GIF Deck keys; after the idle time the deck switches to the GIF Deck Screensaver scene on all 15 keys, which shows only your playlist images. Double-click any deck key to return to your previous scene and page. GIF changes fade out and in. While the screensaver runs, the keys can turn black after a set time; tap any key to bring it back, with an optional fade-in.",
       "Icon": "static/action-icon.png",
       "PropertyInspectorPath": "propertyInspector/index.html",
       "Controllers": [
@@ -52,7 +52,7 @@
       "Settings": {},
       "States": [
         {
-          "Image": "static/tile.png",
+          "Image": "static/key-icon.png",
           "ShowTitle": false,
           "TitleAlignment": "middle",
           "FontSize": "8"

@@ -1,6 +1,6 @@
 {
   "name": "streamdock-gif-deck",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "private": true,
   "description": "Full-deck GIF, full-deck screensaver playlist with idle auto-start, for Soomfon Stream Dock CN001 (5x3 keys) and Stream Controller",
   "license": "MIT",
